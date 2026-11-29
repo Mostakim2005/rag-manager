@@ -22,9 +22,11 @@
 * **Smoke Test:** `uv run rag-manager health --json`
 * **Structure & Doc Checks:** Validate `docs/*.md` search-first `### [TYPE: Slug]` headers and UTF-8 without BOM JSON parity
 
+* **Server Supervision Rule:** Never run external local servers (`Ollama`, `RAG Manager`, etc.) as pinned Antigravity background daemon tasks; start and stop them externally through `Server Manager` (`server-manager start|stop reg-ollama|reg-ragmanager` or `ServerManager.exe`).
+
 ## 3. Repository Directory Structure & Conventions
 * `.github/workflows/` - GitHub Actions CI (`ci.yml` with patch-ready failure report artifact).
-* `src/rag_manager/` - Modular Python source (planned: `config.py`, `db.py`, `embedder.py`, `transcribe.py`, `xref.py`, `ingest/`, `connectors/`, `server.py`, `mcp_server.py`, `cli.py`).
+* `src/rag_manager/` - Modular Python source (`config.py`, `db.py`, `embedder.py`, `xref.py`, `service.py`, `ingest/`, `connectors/`, `server.py`, `mcp_server.py`, `cli.py`; planned: `transcribe.py`).
 * `tests/` - Pytest unit and integration tests with offline fixture mocks for Ollama/Groq/AnkiConnect.
 * `docs/` - Core Markdown documentation suite (`PRODUCT.md`, `ARCHITECTURE.md`, `DECISIONS_AND_TRAPS.md`). Scan with `grep -A 1 "^### \[" docs/`.
 * `preview/` - On-demand interactive HTML/CSS/JS visual previews only when explicitly requested.
@@ -34,4 +36,4 @@
 * **TRAP 2:** Never open a second writer to the SQLite index DB or omit WAL/busy_timeout pragmas — see `docs/DECISIONS_AND_TRAPS.md` -> `[TRAP: SQLite-WAL-Single-Writer-Only]`.
 * **TRAP 3:** Never silently overwrite files owned by Obsidian, GaussBoard, Mermaid Manager, or Anki — see `docs/DECISIONS_AND_TRAPS.md` -> `[TRAP: Canonical-Owner-No-Silent-Clobber]`.
 * **TRAP 4:** Never write JSON/YAML/config files with a UTF-8 BOM or commit `ecosystem-secrets.json` / `GROQ_API_KEY` — see `docs/DECISIONS_AND_TRAPS.md` -> `[TRAP: UTF8-No-BOM-And-Secret-Hygiene]`.
-* **TRAP 5:** Never flood local Ollama RAM with unconstrained concurrency (`OLLAMA_NUM_THREAD=4`, `MAX_LOADED_MODELS=1`) — see `docs/DECISIONS_AND_TRAPS.md` -> `[TRAP: Ollama-Memory-And-Model-Thrashing]`.
+* **TRAP 5:** Never flood local Ollama RAM/CPU with unconstrained concurrency (`OLLAMA_NUM_THREAD=2`, `MAX_LOADED_MODELS=1`, batch=8, 100 ms cooldown) — see `docs/DECISIONS_AND_TRAPS.md` -> `[TRAP: Ollama-Memory-And-Model-Thrashing]`.

@@ -30,21 +30,25 @@ def _make_fake_ollama_transport() -> httpx.MockTransport:
         if request.url.path == "/api/embed":
             payload = json.loads(request.content.decode("utf-8"))
             inp = payload.get("input", "")
-            text = inp.get("text", "") if isinstance(inp, dict) else str(inp)
-            has_img = isinstance(inp, dict) and "image" in inp
-            vec = np.zeros(8, dtype=np.float32)
-            lowered = text.lower()
-            if "kirchhoff" in lowered or "voltage" in lowered:
-                vec[0] = 1.0
-            if "capacitor" in lowered or "time constant" in lowered:
-                vec[1] = 1.0
-            if "working memory" in lowered or "cognitive" in lowered:
-                vec[2] = 1.0
-            if has_img:
-                vec[3] = 0.8
-            if float(np.linalg.norm(vec)) == 0.0:
-                vec[4] = 1.0
-            return httpx.Response(200, json={"embeddings": [vec.tolist()]})
+            items = inp if isinstance(inp, list) else [inp]
+            vecs: list[list[float]] = []
+            for item in items:
+                text = item.get("text", "") if isinstance(item, dict) else str(item)
+                has_img = isinstance(item, dict) and "image" in item
+                vec = np.zeros(8, dtype=np.float32)
+                lowered = text.lower()
+                if "kirchhoff" in lowered or "voltage" in lowered:
+                    vec[0] = 1.0
+                if "capacitor" in lowered or "time constant" in lowered:
+                    vec[1] = 1.0
+                if "working memory" in lowered or "cognitive" in lowered:
+                    vec[2] = 1.0
+                if has_img:
+                    vec[3] = 0.8
+                if float(np.linalg.norm(vec)) == 0.0:
+                    vec[4] = 1.0
+                vecs.append(vec.tolist())
+            return httpx.Response(200, json={"embeddings": vecs})
         return httpx.Response(404)
 
     return httpx.MockTransport(handler)
@@ -110,6 +114,22 @@ def test_registry_and_secrets_loading(tmp_path: Path) -> None:
     assert load_ecosystem_secrets(sec_file)["ragManager"] == "tok_test_123"
 
 
+def test_embedder_forwards_num_thread_option() -> None:
+    seen: list[dict[str, object]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/embed":
+            seen.append(json.loads(request.content.decode("utf-8")))
+            return httpx.Response(200, json={"embeddings": [[1.0, 0.0]]})
+        return httpx.Response(404)
+
+    client = httpx.Client(base_url="http://127.0.0.1:11434", transport=httpx.MockTransport(handler))
+    embedder = OllamaMultimodalClient(num_thread=2, delay_ms=0, client=client)
+    vec = embedder.embed_text("hello")
+    assert len(vec) == 2
+    assert seen[0]["options"] == {"num_thread": 2}
+
+
 def test_parse_filename_and_chunking() -> None:
     title, author = parse_book_filename(Path("Circuit Analysis Demystified - David McMahon.pdf"))
     assert title == "Circuit Analysis Demystified"
@@ -169,9 +189,10 @@ def test_ingest_pdf_renders_page_image(tmp_path: Path) -> None:
         store=store,
         embedder=embedder,
         cache_dir=tmp_path / "cache",
-        render_images="all",
+        render_images="auto",
     )
     assert res.status == "indexed"
+    assert res.text_chunks == 0
     assert res.image_chunks == 1
     rendered = list((tmp_path / "cache" / "book_pages").rglob("page_0001.png"))
     assert len(rendered) == 1

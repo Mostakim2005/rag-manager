@@ -1,0 +1,314 @@
+"""Shared headless service layer used by CLI, REST API, and Streamable MCP server."""
+
+from __future__ import annotations
+
+import threading
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from rag_manager import __version__
+from rag_manager.config import RagConfig
+from rag_manager.connectors.books import RenderImageMode
+from rag_manager.connectors.notes import extract_text_artifact
+from rag_manager.db import IndexStore
+from rag_manager.embedder import OllamaMultimodalClient, OllamaUnavailableError
+from rag_manager.ingest.pipeline import IngestResult, ingest_book_file
+from rag_manager.xref import SourceApp, slugify
+
+
+class RagService:
+    """Single-writer coordinator wrapping IndexStore, Ollama, and Pentagram connectors."""
+
+    def __init__(
+        self,
+        config: RagConfig | None = None,
+        *,
+        store: IndexStore | None = None,
+        embedder: OllamaMultimodalClient | None = None,
+    ) -> None:
+        self.config = config or RagConfig.from_environment()
+        self.store = store or IndexStore(self.config.db_path)
+        self.embedder = embedder or OllamaMultimodalClient(
+            base_url=self.config.ollama_url,
+            model=self.config.primary_embedding_model,
+            fallback_model=self.config.fallback_embedding_model,
+            num_thread=self.config.embed_num_thread,
+            delay_ms=self.config.embed_delay_ms,
+        )
+        self._write_lock = threading.Lock()
+
+    def close(self) -> None:
+        """Release underlying HTTP client resources."""
+        self.embedder.close()
+
+    def health(self) -> dict[str, Any]:
+        """Return Ollama + SQLite WAL index health snapshot."""
+        ollama = self.embedder.health()
+        db_stats = self.store.stats()
+        ok = ollama.reachable and (ollama.primary_ready or ollama.fallback_ready)
+        return {
+            "ok": ok,
+            "service": "rag-manager",
+            "version": __version__,
+            "ollama": ollama.to_dict(),
+            "database": db_stats,
+            "books_root": str(self.config.books_root) if self.config.books_root else None,
+            "obsidian_vault": (
+                str(self.config.obsidian_vault_path) if self.config.obsidian_vault_path else None
+            ),
+        }
+
+    def stats(self) -> dict[str, Any]:
+        """Return indexed artifacts, chunks, and modality counts."""
+        return {"ok": True, "database": self.store.stats()}
+
+    def search(
+        self,
+        query: str,
+        *,
+        top_k: int = 5,
+        title: str | None = None,
+        modality: str | None = None,
+        fts_only: bool = False,
+    ) -> dict[str, Any]:
+        """Run hybrid FTS5 + multimodal vector RRF search."""
+        cleaned = query.strip()
+        if not cleaned:
+            raise ValueError("Query cannot be empty")
+
+        q_vec: list[float] | None = None
+        mode = "hybrid_rrf"
+        if not fts_only:
+            try:
+                q_vec = self.embedder.embed_text(cleaned, is_query=True)
+            except OllamaUnavailableError:
+                mode = "fts5_fallback"
+        else:
+            mode = "fts5_only"
+
+        hits = self.store.hybrid_search_rrf(
+            cleaned,
+            q_vec,
+            top_k=top_k,
+            title_filter=title,
+            modality=modality,
+        )
+        return {
+            "ok": True,
+            "mode": mode,
+            "query": cleaned,
+            "count": len(hits),
+            "hits": [h.to_dict() for h in hits],
+        }
+
+    def ingest_book(
+        self,
+        file_path: Path,
+        *,
+        render_images: RenderImageMode = "auto",
+        max_image_pages: int | None = 20,
+        max_pages: int | None = None,
+        force: bool = False,
+    ) -> IngestResult:
+        """Ingest or skip a PDF/EPUB book under the single-writer lock."""
+        with self._write_lock:
+            return ingest_book_file(
+                file_path,
+                store=self.store,
+                embedder=self.embedder,
+                cache_dir=self.config.cache_dir,
+                render_images=render_images,
+                max_image_pages=max_image_pages,
+                max_pages=max_pages,
+                batch_size=self.config.embed_batch_size,
+                force=force,
+            )
+
+    def ingest_event(
+        self,
+        *,
+        source_app: SourceApp,
+        file_path: Path,
+        xref_id: str | None = None,
+        event_type: str = "updated",
+        force: bool = False,
+    ) -> dict[str, Any]:
+        """Handle live canonical-owner change events from Pentagram apps."""
+        resolved = file_path.resolve()
+        if event_type == "deleted":
+            with self._write_lock:
+                removed = self.store.delete_artifact_by_source(
+                    resolved.as_uri(),
+                    file_path=resolved,
+                )
+            return {
+                "ok": True,
+                "status": "deleted" if removed else "not_found",
+                "path": str(resolved),
+            }
+
+        if not resolved.is_file():
+            raise FileNotFoundError(f"Artifact file not found: {resolved}")
+
+        suffix = resolved.suffix.lower()
+        if suffix in (".pdf", ".epub"):
+            res = self.ingest_book(resolved, force=force)
+            return {"ok": True, "result": res.to_dict()}
+
+        if suffix in (".md", ".markdown", ".mmd", ".mermaid", ".txt"):
+            payload = extract_text_artifact(
+                resolved,
+                source_app=source_app,
+                vault_root=self.config.obsidian_vault_path,
+                xref_override=xref_id,
+            )
+            with self._write_lock:
+                if (
+                    not force
+                    and self.store.get_artifact_hash(payload.source_uri) == payload.content_hash
+                ):
+                    return {
+                        "ok": True,
+                        "status": "skipped_unchanged",
+                        "xref_id": payload.xref_id,
+                        "source_uri": payload.source_uri,
+                    }
+                embeddings = [
+                    self.embedder.embed_text(chunk.text_content, is_query=False)
+                    for chunk in payload.chunks
+                ]
+                artifact_id = self.store.upsert_artifact(
+                    payload,
+                    embeddings=embeddings,
+                    embedding_model=self.embedder.model,
+                )
+                fm = payload.metadata.get("frontmatter", {})
+                if isinstance(fm, dict):
+                    linked_book = fm.get("book_xref_id")
+                    if isinstance(linked_book, str) and linked_book.strip():
+                        self.store.upsert_xref_edge(
+                            payload.xref_id,
+                            linked_book.strip(),
+                            "references_book",
+                            source_app,
+                        )
+            return {
+                "ok": True,
+                "status": "indexed",
+                "artifact_id": artifact_id,
+                "xref_id": payload.xref_id,
+                "source_uri": payload.source_uri,
+                "chunks": len(payload.chunks),
+            }
+
+        raise ValueError(f"Unsupported event artifact extension: {resolved.suffix}")
+
+    def resolve_xref(self, xref_id: str) -> dict[str, Any]:
+        """Resolve canonical artifact metadata and linked cross-references."""
+        return {"ok": True, **self.store.resolve_xref(xref_id)}
+
+    def export_obsidian_reading_note(
+        self,
+        book_xref_id: str,
+        *,
+        vault_path: Path | None = None,
+        subfolder: str = "Studies/Reading Notes",
+        overwrite: bool = False,
+    ) -> dict[str, Any]:
+        """Create a brand-new xref_id-linked reading hub note in Obsidian Nihon vault."""
+        target_vault = vault_path or self.config.obsidian_vault_path
+        if target_vault is None:
+            raise ValueError("Obsidian vaultPath is not configured in ecosystem-registry.json")
+
+        resolved_info = self.store.resolve_xref(book_xref_id)
+        artifacts = resolved_info.get("artifacts", [])
+        if not artifacts:
+            raise ValueError(f"No indexed artifact found for xref_id '{book_xref_id}'")
+        book = artifacts[0]
+        title = str(book["title"])
+        author = str(book["author"])
+        source_uri = str(book["source_uri"])
+        file_path = str(book["file_path"])
+        safe_md_uri = source_uri.replace("(", "%28").replace(")", "%29")
+
+        note_dir = target_vault / subfolder
+        note_dir.mkdir(parents=True, exist_ok=True)
+        safe_stem = "".join(ch for ch in title if ch not in r'<>:"/\|?*').strip() or "Reading Hub"
+        note_path = note_dir / f"{safe_stem} - Reading Hub.md"
+        if note_path.exists() and not overwrite:
+            raise FileExistsError(
+                f"Refusing to overwrite existing Obsidian note (Trap 3): {note_path}"
+            )
+
+        note_xref_id = f"xref_note_{slugify(safe_stem, max_len=36)}"
+        now_iso = datetime.now(UTC).astimezone().isoformat(timespec="seconds")
+        rel_vault_path = note_path.relative_to(target_vault).as_posix()
+        obsidian_uri = (
+            f"obsidian://open?vault={target_vault.name}&file={rel_vault_path.replace(' ', '%20')}"
+        )
+
+        # Pull a few representative chunks for the reading overview
+        search_res = self.search(title, top_k=5, title=title, fts_only=True)
+        sample_pages = sorted(
+            {int(h["page_number"]) for h in search_res["hits"] if h.get("page_number") is not None}
+        )
+        pages_line = ", ".join(str(p) for p in sample_pages) if sample_pages else "1+"
+
+        md_lines = [
+            "---",
+            f'title: "{title} — Reading Hub"',
+            f"date: {datetime.now().strftime('%Y-%m-%d')}",
+            f"updated_at: {now_iso}",
+            f'xref_id: "{note_xref_id}"',
+            "source_app: obsidian",
+            f'source_uri: "{obsidian_uri}"',
+            f'book_xref_id: "{book_xref_id}"',
+            f'book_uri: "{source_uri}"',
+            "tags: [reading-hub, rag-manager, alexandria]",
+            "---",
+            "",
+            f"# {title} — Reading Hub",
+            "",
+            f"* **Author:** {author}",
+            f"* **Canonical Book File:** [{Path(file_path).name}]({safe_md_uri})",
+            f"* **Book `xref_id`:** `{book_xref_id}`",
+            f"* **Indexed Chunks:** `{book.get('chunk_count', 0)}` (Sample pages: {pages_line})",
+            "",
+            "## Study Questions & Key Concepts",
+            "",
+            (
+                f"Query this book via `RAG Manager` (`http://127.0.0.1:27130` or "
+                f'`rag-manager search --title "{title}"`):'
+            ),
+            "",
+            "```bash",
+            f'uv run rag-manager search "core concepts" --title "{title}" --json',
+            "```",
+            "",
+            "<!-- xref:block:notes -->",
+            "## Personal Reading Notes",
+            "",
+            (
+                "- *(Add your own Obsidian notes, GaussBoard `gaussboard://` links, "
+                "and Anki card IDs here.)*"
+            ),
+            "",
+        ]
+        note_path.write_text("\n".join(md_lines), encoding="utf-8")
+
+        event_res = self.ingest_event(
+            source_app="obsidian",
+            file_path=note_path,
+            xref_id=note_xref_id,
+            event_type="created",
+            force=True,
+        )
+        return {
+            "ok": True,
+            "note_path": str(note_path),
+            "note_xref_id": note_xref_id,
+            "book_xref_id": book_xref_id,
+            "obsidian_uri": obsidian_uri,
+            "indexed": event_res,
+        }

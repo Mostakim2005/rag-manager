@@ -6,9 +6,9 @@ This project is licensed under **PolyForm Noncommercial 1.0.0** (see `LICENSE`).
 
 | Component / Package | License | Upstream Link | Purpose |
 | :--- | :--- | :--- | :--- |
-| FastAPI *(Alpha 1)* | MIT | https://github.com/fastapi/fastapi | Loopback HTTP & REST server (`127.0.0.1:27130`) |
-| Uvicorn *(Alpha 1)* | BSD-3-Clause | https://github.com/encode/uvicorn | ASGI server runtime |
-| MCP Python SDK *(Alpha 1)* | MIT | https://github.com/modelcontextprotocol/python-sdk | Streamable HTTP `/mcp` server |
+| FastAPI | MIT | https://github.com/fastapi/fastapi | Loopback HTTP & REST server (`127.0.0.1:27130`) |
+| Uvicorn | BSD-3-Clause | https://github.com/encode/uvicorn | ASGI server runtime |
+| MCP Python SDK | MIT | https://github.com/modelcontextprotocol/python-sdk | Streamable HTTP `/mcp` server |
 | Typer | MIT | https://github.com/fastapi/typer | `--json` CLI command interface |
 | Pydantic | MIT | https://github.com/pydantic/pydantic | Configuration & payload validation |
 | HTTPX | BSD-3-Clause | https://github.com/encode/httpx | Client for Ollama, AnkiConnect, Obsidian Agent Manager |

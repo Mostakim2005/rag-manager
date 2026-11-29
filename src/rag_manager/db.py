@@ -221,7 +221,7 @@ class IndexStore:
                     artifact.author,
                     str(artifact.file_path),
                     artifact.content_hash,
-                    json.dumps(artifact.metadata, ensure_ascii=False),
+                    json.dumps(artifact.metadata, ensure_ascii=False, default=str),
                     now,
                 ),
             )
@@ -419,7 +419,9 @@ class IndexStore:
             ).fetchall()
             book_rows = conn.execute(
                 """
-                SELECT a.title, a.author, a.xref_id, a.file_path, COUNT(c.chunk_id) AS chunk_count
+                SELECT
+                    a.title, a.author, a.xref_id, a.source_app, a.source_uri,
+                    a.file_path, COUNT(c.chunk_id) AS chunk_count
                 FROM artifacts a
                 LEFT JOIN chunks c ON c.artifact_id = a.artifact_id
                 GROUP BY a.artifact_id
@@ -437,9 +439,118 @@ class IndexStore:
                         "title": str(r["title"]),
                         "author": str(r["author"]),
                         "xref_id": str(r["xref_id"]),
+                        "source_app": str(r["source_app"]),
+                        "source_uri": str(r["source_uri"]),
                         "file_path": str(r["file_path"]),
                         "chunk_count": int(r["chunk_count"]),
                     }
                     for r in book_rows
+                ],
+            }
+
+    def delete_artifact_by_source(
+        self,
+        source_uri: str,
+        *,
+        file_path: Path | None = None,
+    ) -> bool:
+        """Delete an artifact and its FTS5/vector chunks atomically by URI or file path."""
+        if not self.db_path.exists():
+            return False
+        with self.connect(read_only=False) as conn:
+            if file_path is not None:
+                row = conn.execute(
+                    """
+                    SELECT artifact_id FROM artifacts
+                    WHERE source_uri = ? OR LOWER(file_path) = LOWER(?)
+                    """,
+                    (source_uri, str(file_path)),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT artifact_id FROM artifacts WHERE source_uri = ?",
+                    (source_uri,),
+                ).fetchone()
+            if row is None:
+                return False
+            artifact_id = str(row["artifact_id"])
+            conn.execute("DELETE FROM chunks_fts WHERE artifact_id = ?", (artifact_id,))
+            conn.execute("DELETE FROM chunks WHERE artifact_id = ?", (artifact_id,))
+            conn.execute("DELETE FROM artifacts WHERE artifact_id = ?", (artifact_id,))
+            conn.commit()
+            return True
+
+    def upsert_xref_edge(
+        self,
+        from_xref_id: str,
+        to_xref_id: str,
+        relation: str,
+        source_app: str,
+    ) -> None:
+        """Insert or update a directed cross-reference edge inside SQLite WAL."""
+        with self.connect(read_only=False) as conn:
+            conn.executescript(_SCHEMA_SQL)
+            conn.execute(
+                """
+                INSERT INTO xref_edges (from_xref_id, to_xref_id, relation, source_app)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(from_xref_id, to_xref_id, relation) DO UPDATE SET
+                    source_app = excluded.source_app
+                """,
+                (from_xref_id, to_xref_id, relation, source_app),
+            )
+            conn.commit()
+
+    def resolve_xref(self, xref_id: str) -> dict[str, Any]:
+        """Resolve all artifacts matching xref_id plus connected xref_edges."""
+        if not self.db_path.exists():
+            return {"xref_id": xref_id, "artifacts": [], "edges": []}
+        with self.connect(read_only=True) as conn:
+            art_rows = conn.execute(
+                """
+                SELECT
+                    a.artifact_id, a.xref_id, a.source_app, a.source_uri,
+                    a.title, a.author, a.file_path, a.metadata_json, a.updated_at,
+                    COUNT(c.chunk_id) AS chunk_count
+                FROM artifacts a
+                LEFT JOIN chunks c ON c.artifact_id = a.artifact_id
+                WHERE a.xref_id = ?
+                GROUP BY a.artifact_id
+                """,
+                (xref_id,),
+            ).fetchall()
+            edge_rows = conn.execute(
+                """
+                SELECT from_xref_id, to_xref_id, relation, source_app
+                FROM xref_edges
+                WHERE from_xref_id = ? OR to_xref_id = ?
+                """,
+                (xref_id, xref_id),
+            ).fetchall()
+            return {
+                "xref_id": xref_id,
+                "artifacts": [
+                    {
+                        "artifact_id": str(r["artifact_id"]),
+                        "xref_id": str(r["xref_id"]),
+                        "source_app": str(r["source_app"]),
+                        "source_uri": str(r["source_uri"]),
+                        "title": str(r["title"]),
+                        "author": str(r["author"]),
+                        "file_path": str(r["file_path"]),
+                        "metadata": json.loads(str(r["metadata_json"])),
+                        "updated_at": str(r["updated_at"]),
+                        "chunk_count": int(r["chunk_count"]),
+                    }
+                    for r in art_rows
+                ],
+                "edges": [
+                    {
+                        "from_xref_id": str(e["from_xref_id"]),
+                        "to_xref_id": str(e["to_xref_id"]),
+                        "relation": str(e["relation"]),
+                        "source_app": str(e["source_app"]),
+                    }
+                    for e in edge_rows
                 ],
             }

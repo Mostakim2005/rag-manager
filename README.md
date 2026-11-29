@@ -23,4 +23,4 @@ Plus your local textbook archive (`E:\Books`) and lecture recordings transcribed
 * [`docs/DECISIONS_AND_TRAPS.md`](docs/DECISIONS_AND_TRAPS.md) — Locked architectural decisions (including Python `uv` over Go+Python split) and engineering traps
 * [`AGENTS.md`](AGENTS.md) — Project-specific verification commands and trap pointers
 
-*(Current status: Alpha 2 CLI vertical slice active — local book ingestion, SQLite WAL FTS5 + `embeddinggemma-2:440m` hybrid search verified; Alpha 1 `:27130` server next.)*
+*(Current status: Alpha 1 complete — authenticated `:27130` FastAPI + Streamable `/mcp` server, SQLite WAL FTS5 + `embeddinggemma-2:440m` hybrid search, `E:\Books` PDF/EPUB ingestion, and Obsidian `Nihon` reading-hub export active; managed via `Server Manager` (`reg-ragmanager`).)*

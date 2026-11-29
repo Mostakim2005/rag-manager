@@ -72,6 +72,9 @@ flowchart TB
   * `src/rag_manager/config.py :: load_ecosystem_registry`
   * `src/rag_manager/config.py :: load_ecosystem_secrets`
   * `src/rag_manager/config.py :: RagConfig`
+  * `src/rag_manager/server.py :: is_allowed_host`
+  * `src/rag_manager/server.py :: verify_loopback_request`
+  * `src/rag_manager/server.py :: create_app`
 
 ### [FLOW: Multimodal-Ingest-And-Xref-Sync] | Aliases: ingest pipeline, embeddinggemma-2, groq whisper, xref_id, rrf
 > **1-Line Summary:** Ingests changed notes, diagrams, boards, PDFs, Anki cards, or lecture media incrementally by content hash, writes multimodal embeddings and `xref_id` edges into SQLite WAL, and exposes them instantly across the Pentagram.
@@ -101,12 +104,15 @@ flowchart LR
 ```
 
 * **Code Anchors:**
+  * `src/rag_manager/service.py :: RagService`
   * `src/rag_manager/ingest/pipeline.py :: ingest_book_file`
   * `src/rag_manager/connectors/books.py :: extract_book`
   * `src/rag_manager/connectors/books.py :: compute_file_sha256`
+  * `src/rag_manager/connectors/notes.py :: extract_text_artifact`
   * `src/rag_manager/embedder.py :: OllamaMultimodalClient`
   * `src/rag_manager/db.py :: IndexStore`
   * `src/rag_manager/xref.py :: make_book_xref_id`
+  * `src/rag_manager/mcp_server.py :: create_mcp_server`
   * `src/rag_manager/cli.py :: app`
 
 ## 4. Recipes: How to Add New Things Safely

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import threading
+import time
 from dataclasses import dataclass
 from typing import Any
 
@@ -49,12 +50,16 @@ class OllamaMultimodalClient:
         base_url: str = "http://127.0.0.1:11434",
         model: str = "embeddinggemma-2:440m",
         fallback_model: str = "embeddinggemma-2:270m",
+        num_thread: int = 2,
+        delay_ms: int = 100,
         timeout_seconds: float = 120.0,
         client: httpx.Client | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.model = model
         self.fallback_model = fallback_model
+        self.num_thread = max(1, num_thread)
+        self.delay_ms = max(0, delay_ms)
         self._lock = threading.Lock()
         self._owns_client = client is None
         self._client = client or httpx.Client(base_url=self.base_url, timeout=timeout_seconds)
@@ -102,10 +107,14 @@ class OllamaMultimodalClient:
                 error=str(exc),
             )
 
-    def _post_embed(self, payload: dict[str, Any]) -> list[float]:
+    def _post_embed_many(self, payload: dict[str, Any]) -> list[list[float]]:
+        req_payload = {
+            **payload,
+            "options": {"num_thread": self.num_thread},
+        }
         with self._lock:
             try:
-                resp = self._client.post("/api/embed", json=payload)
+                resp = self._client.post("/api/embed", json=req_payload)
                 resp.raise_for_status()
             except httpx.HTTPError as exc:
                 raise OllamaUnavailableError(f"Ollama embed request failed: {exc}") from exc
@@ -114,21 +123,44 @@ class OllamaMultimodalClient:
         embeddings = data.get("embeddings")
         if not isinstance(embeddings, list) or not embeddings:
             raise OllamaUnavailableError(f"Ollama returned no embeddings for model {self.model}")
-        first = embeddings[0]
-        if not isinstance(first, list):
-            raise OllamaUnavailableError("Malformed embedding vector from Ollama")
-        return [float(x) for x in first]
+        result: list[list[float]] = []
+        for item in embeddings:
+            if not isinstance(item, list):
+                raise OllamaUnavailableError("Malformed embedding vector from Ollama")
+            result.append([float(x) for x in item])
+        return result
+
+    def _post_embed(self, payload: dict[str, Any]) -> list[float]:
+        return self._post_embed_many(payload)[0]
 
     def embed_text(self, text: str, *, is_query: bool = False) -> list[float]:
         """Embed a text chunk or query string."""
-        cleaned = " ".join(text.split())
-        if not cleaned:
-            cleaned = "empty"
+        cleaned = " ".join(text.split()) or "empty"
         prompt = f"query: {cleaned}" if is_query else cleaned
         return self._post_embed({"model": self.model, "input": prompt})
 
+    def embed_texts(self, texts: list[str], *, batch_size: int = 8) -> list[list[float]]:
+        """Embed text chunks sequentially in bounded small batches with gentle CPU cooldown."""
+        if not texts:
+            return []
+        vectors: list[list[float]] = []
+        step = max(batch_size, 1)
+        for start in range(0, len(texts), step):
+            if start > 0 and self.delay_ms > 0:
+                time.sleep(self.delay_ms / 1000.0)
+            batch = [" ".join(t.split()) or "empty" for t in texts[start : start + step]]
+            vecs = self._post_embed_many({"model": self.model, "input": batch})
+            if len(vecs) != len(batch):
+                raise OllamaUnavailableError(
+                    f"Ollama returned {len(vecs)} embeddings for batch of {len(batch)}"
+                )
+            vectors.extend(vecs)
+        return vectors
+
     def embed_image(self, image_bytes: bytes, caption_text: str = "") -> list[float]:
         """Embed a PNG/JPEG image (optionally paired with short caption text) via CLIP projector."""
+        if self.delay_ms > 0:
+            time.sleep(self.delay_ms / 1000.0)
         b64 = base64.b64encode(image_bytes).decode("ascii")
         structured_input: dict[str, str] = {"image": b64}
         cleaned_caption = " ".join(caption_text.split())

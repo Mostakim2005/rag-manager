@@ -54,6 +54,7 @@ def ingest_book_file(
     render_images: RenderImageMode = "auto",
     max_image_pages: int | None = 20,
     max_pages: int | None = None,
+    batch_size: int = 8,
     force: bool = False,
     progress_cb: Callable[[int, int, str], None] | None = None,
 ) -> IngestResult:
@@ -97,17 +98,39 @@ def ingest_book_file(
 
     embeddings: list[list[float]] = []
     total = len(payload.chunks)
-    for idx, chunk in enumerate(payload.chunks, start=1):
+    text_indices = [
+        i for i, c in enumerate(payload.chunks) if not (c.modality == "page_image" and c.image_path)
+    ]
+    image_indices = [
+        i for i, c in enumerate(payload.chunks) if c.modality == "page_image" and c.image_path
+    ]
+    vec_by_idx: dict[int, list[float]] = {}
+
+    # Embed text chunks sequentially in bounded small batches with gentle cooldown.
+    step = max(batch_size, 1)
+    for pos in range(0, len(text_indices), step):
+        group = text_indices[pos : pos + step]
         if progress_cb is not None:
-            progress_cb(idx, total, chunk.modality)
-        if chunk.modality == "page_image" and chunk.image_path is not None:
-            vec = embedder.embed_image(
-                chunk.image_path.read_bytes(),
-                caption_text=chunk.embed_prompt or chunk.text_content,
-            )
-        else:
-            vec = embedder.embed_text(chunk.text_content, is_query=False)
-        embeddings.append(vec)
+            progress_cb(min(pos + len(group), total), total, "text")
+        vecs = embedder.embed_texts(
+            [payload.chunks[idx].text_content for idx in group],
+            batch_size=step,
+        )
+        for idx, vec in zip(group, vecs, strict=True):
+            vec_by_idx[idx] = vec
+
+    base_done = len(text_indices)
+    for offset, idx in enumerate(image_indices, start=1):
+        chunk = payload.chunks[idx]
+        if progress_cb is not None:
+            progress_cb(base_done + offset, total, "page_image")
+        assert chunk.image_path is not None
+        vec_by_idx[idx] = embedder.embed_image(
+            chunk.image_path.read_bytes(),
+            caption_text=chunk.embed_prompt or chunk.text_content,
+        )
+
+    embeddings = [vec_by_idx[i] for i in range(total)]
 
     artifact_id = store.upsert_artifact(
         payload,

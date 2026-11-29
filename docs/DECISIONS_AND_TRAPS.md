@@ -68,8 +68,10 @@ flowchart LR
 > **1-Line Summary:** Never bind `RAG Manager` to `0.0.0.0` or allow browser `Origin` headers — any web page you visit could otherwise read your private vault and books index.
 * **Strict Rule:** **NEVER** bind Uvicorn outside `127.0.0.1`, skip `Host` header validation, or omit `Origin` header rejection (`403`) + Bearer verification.
 * **Why This Trap Exists (Plain English):** Localhost services without `Origin` + `Host` + Bearer checks are vulnerable to cross-site requests and DNS rebinding from malicious browser tabs.
-* **Planned Protected Anchors:**
-  * `src/rag_manager/server.py` -> `verify_loopback_request`
+* **Protected Code Anchors:**
+  * `src/rag_manager/server.py :: is_allowed_host`
+  * `src/rag_manager/server.py :: verify_loopback_request`
+  * `src/rag_manager/server.py :: run_server`
 
 ### [TRAP: SQLite-WAL-Single-Writer-Only] | Aliases: database is locked, sqlite wal, busy_timeout, single writer
 > **1-Line Summary:** Only the `RAG Manager` service may write to its SQLite database; CLI reads or external tools must either call `:27130` or open with `?mode=ro`, and WAL + `busy_timeout=5000` must always be enabled.
@@ -84,6 +86,7 @@ flowchart LR
 * **Why This Trap Exists (Plain English):** Automatic two-way file rewriting between Obsidian, GaussBoard, and DeepTutor causes silent data loss if you edited the file in another window.
 * **Protected Code Anchors:**
   * `src/rag_manager/xref.py :: extract_xref_metadata`
+  * `src/rag_manager/service.py :: RagService`
 
 ### [TRAP: UTF8-No-BOM-And-Secret-Hygiene] | Aliases: utf8 bom, groq api key, ecosystem-secrets, electron-store
 > **1-Line Summary:** Never write JSON/config/Mermaid files with a UTF-8 BOM and never log or commit `ecosystem-secrets.json` or `GROQ_API_KEY`.
@@ -93,8 +96,8 @@ flowchart LR
   * `src/rag_manager/config.py :: load_ecosystem_secrets`
 
 ### [TRAP: Ollama-Memory-And-Model-Thrashing] | Aliases: embeddinggemma-2, OLLAMA_NUM_THREAD, MAX_LOADED_MODELS, OOM
-> **1-Line Summary:** Bound concurrent Ollama embedding requests and honor `OLLAMA_NUM_THREAD=4` / `MAX_LOADED_MODELS=1` so bulk indexing `E:\Books` does not freeze Windows or evict active chat models unpredictably.
-* **Strict Rule:** **NEVER** fire unbounded parallel `asyncio.gather` embedding batches at `127.0.0.1:11434`. Use a bounded semaphore and sequential/small-batch embedding queues.
-* **Why This Trap Exists (Plain English):** Rendering and embedding hundreds of textbook pages through multimodal `embeddinggemma-2:440m` without concurrency limits saturates CPU/VRAM and stalls interactive DeepTutor/Obsidian responses.
+> **1-Line Summary:** Bound concurrent Ollama embedding requests, throttle CPU (`OLLAMA_NUM_THREAD=2`, batch=8, 100 ms cooldown), and honor `MAX_LOADED_MODELS=1` so bulk indexing `E:\Books` stays gentle on Windows and never evicts active chat models unpredictably.
+* **Strict Rule:** **NEVER** fire unbounded parallel `asyncio.gather` embedding batches at `127.0.0.1:11434`. Use sequential small batches (`batch_size=8`), gentle cooldown (`delay_ms=100`), and `num_thread=2`.
+* **Why This Trap Exists (Plain English):** Rendering and embedding textbook pages through multimodal `embeddinggemma-2:440m` on CPU saturates system threads and stalls Windows/DeepTutor responsiveness unless throttled cleanly.
 * **Protected Code Anchors:**
   * `src/rag_manager/embedder.py :: OllamaMultimodalClient`

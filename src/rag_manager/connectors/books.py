@@ -128,7 +128,12 @@ def extract_pdf_book(
         elif render_images == "auto":
             prioritized = [item for item in candidate_image_pages if item[2]]
             others = [item for item in candidate_image_pages if not item[2] and item[1].strip()]
-            selected = prioritized + others
+            scanned = [item for item in candidate_image_pages if not item[1].strip()]
+            if not chunks:
+                # Scanned/image-only PDF (e.g. Bengali Board CQ): render all scanned pages first.
+                selected = scanned + prioritized + others
+            else:
+                selected = prioritized + others + scanned
         else:
             selected = []
 

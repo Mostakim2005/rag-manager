@@ -7,13 +7,16 @@ import sys
 from pathlib import Path
 from typing import Annotated, Any
 
+import httpx
 import typer
 
-from rag_manager.config import RagConfig
+from rag_manager.config import RagConfig, load_ecosystem_secrets
 from rag_manager.connectors.books import RenderImageMode
 from rag_manager.db import IndexStore
 from rag_manager.embedder import OllamaMultimodalClient, OllamaUnavailableError
 from rag_manager.ingest.pipeline import ingest_book_file
+from rag_manager.server import DEFAULT_HOST, DEFAULT_PORT, LOOPBACK_HOSTS, run_server
+from rag_manager.service import RagService
 
 EXIT_OK = 0
 EXIT_RUNTIME_ERROR = 1
@@ -22,7 +25,7 @@ EXIT_DEPENDENCY_OFFLINE = 3
 
 app = typer.Typer(
     name="rag-manager",
-    help="Central multimodal RAG CLI for the 5-App Learning Pentagram.",
+    help="Central multimodal RAG CLI & loopback server for the 5-App Learning Pentagram.",
     no_args_is_help=True,
 )
 
@@ -34,16 +37,74 @@ def _emit(payload: dict[str, Any], *, as_json: bool) -> None:
         sys.stdout.write(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
 
 
-def _build_deps(db_path: Path | None) -> tuple[RagConfig, IndexStore, OllamaMultimodalClient]:
+def _build_service(db_path: Path | None) -> RagService:
     cfg = RagConfig.from_environment()
     resolved_db = db_path or cfg.db_path
-    store = IndexStore(resolved_db)
-    embedder = OllamaMultimodalClient(
-        base_url=cfg.ollama_url,
-        model=cfg.primary_embedding_model,
-        fallback_model=cfg.fallback_embedding_model,
+    return RagService(
+        cfg,
+        store=IndexStore(resolved_db),
+        embedder=OllamaMultimodalClient(
+            base_url=cfg.ollama_url,
+            model=cfg.primary_embedding_model,
+            fallback_model=cfg.fallback_embedding_model,
+            num_thread=cfg.embed_num_thread,
+            delay_ms=cfg.embed_delay_ms,
+        ),
     )
-    return cfg, store, embedder
+
+
+def _try_forward_ingest_to_running_server(
+    *,
+    book_path: Path,
+    render_images: RenderImageMode,
+    max_image_pages: int,
+    max_pages: int | None,
+    force: bool,
+) -> dict[str, Any] | None:
+    """Forward writes to :27130 when online so SQLite keeps one writer (Trap 2)."""
+    token = load_ecosystem_secrets().get("ragManager", "")
+    if not token:
+        return None
+    base_url = f"http://{DEFAULT_HOST}:{DEFAULT_PORT}"
+    try:
+        health_resp = httpx.get(f"{base_url}/health", timeout=1.0)
+        if health_resp.status_code != 200:
+            return None
+        payload: dict[str, Any] = {
+            "file_path": str(book_path.resolve()),
+            "render_images": render_images,
+            "max_image_pages": max_image_pages,
+            "force": force,
+        }
+        if max_pages is not None:
+            payload["max_pages"] = max_pages
+        resp = httpx.post(
+            f"{base_url}/v1/ingest/book",
+            json=payload,
+            headers={"Authorization": f"Bearer {token}"},
+            timeout=600.0,
+        )
+        if resp.status_code == 200:
+            data = resp.json()
+            if isinstance(data, dict):
+                return data
+    except httpx.HTTPError:
+        return None
+    return None
+
+
+@app.command()
+def serve(
+    host: Annotated[
+        str, typer.Option("--host", help="Loopback host (127.0.0.1 only).")
+    ] = DEFAULT_HOST,
+    port: Annotated[int, typer.Option("--port", help="Loopback port.")] = DEFAULT_PORT,
+) -> None:
+    """Run the authenticated FastAPI + Streamable /mcp loopback server."""
+    if host not in LOOPBACK_HOSTS:
+        sys.stderr.write(f"Refusing non-loopback host '{host}' (Trap 1)\n")
+        raise typer.Exit(code=EXIT_INVALID_INPUT)
+    run_server(host=host, port=port)
 
 
 @app.command()
@@ -52,21 +113,13 @@ def health(
     db_path: Annotated[Path | None, typer.Option("--db", help="Override SQLite DB path.")] = None,
 ) -> None:
     """Check SQLite index status and local Ollama embedding model readiness."""
-    cfg, store, embedder = _build_deps(db_path)
+    svc = _build_service(db_path)
     try:
-        ollama = embedder.health()
-        db_stats = store.stats()
-        ok = ollama.reachable and (ollama.primary_ready or ollama.fallback_ready)
-        payload = {
-            "ok": ok,
-            "ollama": ollama.to_dict(),
-            "database": db_stats,
-            "books_root": str(cfg.books_root) if cfg.books_root else None,
-        }
+        payload = svc.health()
         _emit(payload, as_json=json_output)
-        raise typer.Exit(code=EXIT_OK if ok else EXIT_DEPENDENCY_OFFLINE)
+        raise typer.Exit(code=EXIT_OK if payload["ok"] else EXIT_DEPENDENCY_OFFLINE)
     finally:
-        embedder.close()
+        svc.close()
 
 
 @app.command("ingest-book")
@@ -95,12 +148,25 @@ def ingest_book(
         _emit({"ok": False, "error": f"File not found: {book_path}"}, as_json=json_output)
         raise typer.Exit(code=EXIT_INVALID_INPUT)
 
-    cfg, store, embedder = _build_deps(db_path)
+    if db_path is None:
+        forwarded = _try_forward_ingest_to_running_server(
+            book_path=book_path,
+            render_images=render_images,
+            max_image_pages=max_image_pages,
+            max_pages=max_pages,
+            force=force,
+        )
+        if forwarded is not None:
+            sys.stderr.write("[ingest] forwarded via running server :27130\n")
+            _emit(forwarded, as_json=json_output)
+            return
+
+    svc = _build_service(db_path)
     try:
-        health_info = embedder.health()
+        health_info = svc.embedder.health()
         if not health_info.reachable:
             _emit(
-                {"ok": False, "error": f"Ollama offline at {cfg.ollama_url}"},
+                {"ok": False, "error": f"Ollama offline at {svc.config.ollama_url}"},
                 as_json=json_output,
             )
             raise typer.Exit(code=EXIT_DEPENDENCY_OFFLINE)
@@ -112,12 +178,13 @@ def ingest_book(
 
         result = ingest_book_file(
             book_path,
-            store=store,
-            embedder=embedder,
-            cache_dir=cfg.cache_dir,
+            store=svc.store,
+            embedder=svc.embedder,
+            cache_dir=svc.config.cache_dir,
             render_images=render_images,
             max_image_pages=None if max_image_pages <= 0 else max_image_pages,
             max_pages=max_pages,
+            batch_size=svc.config.embed_batch_size,
             force=force,
             progress_cb=_log_progress,
         )
@@ -132,7 +199,7 @@ def ingest_book(
         _emit({"ok": False, "error": str(exc)}, as_json=json_output)
         raise typer.Exit(code=EXIT_RUNTIME_ERROR) from exc
     finally:
-        embedder.close()
+        svc.close()
 
 
 @app.command()
@@ -153,38 +220,18 @@ def search(
         _emit({"ok": False, "error": "Query cannot be empty"}, as_json=json_output)
         raise typer.Exit(code=EXIT_INVALID_INPUT)
 
-    _, store, embedder = _build_deps(db_path)
+    svc = _build_service(db_path)
     try:
-        q_vec: list[float] | None = None
-        vector_mode = "hybrid_rrf"
-        if not fts_only:
-            try:
-                q_vec = embedder.embed_text(query, is_query=True)
-            except OllamaUnavailableError as exc:
-                sys.stderr.write(f"[search] Ollama unavailable, falling back to FTS5: {exc}\n")
-                vector_mode = "fts5_fallback"
-        else:
-            vector_mode = "fts5_only"
-
-        hits = store.hybrid_search_rrf(
+        payload = svc.search(
             query,
-            q_vec,
             top_k=top_k,
-            title_filter=title,
+            title=title,
             modality=modality,
+            fts_only=fts_only,
         )
-        _emit(
-            {
-                "ok": True,
-                "mode": vector_mode,
-                "query": query,
-                "count": len(hits),
-                "hits": [h.to_dict() for h in hits],
-            },
-            as_json=json_output,
-        )
+        _emit(payload, as_json=json_output)
     finally:
-        embedder.close()
+        svc.close()
 
 
 @app.command()
@@ -193,11 +240,47 @@ def stats(
     db_path: Annotated[Path | None, typer.Option("--db", help="Override SQLite DB path.")] = None,
 ) -> None:
     """Show indexed artifact and chunk statistics from SQLite."""
-    _, store, embedder = _build_deps(db_path)
+    svc = _build_service(db_path)
     try:
-        _emit({"ok": True, "database": store.stats()}, as_json=json_output)
+        _emit(svc.stats(), as_json=json_output)
     finally:
-        embedder.close()
+        svc.close()
+
+
+@app.command("resolve-xref")
+def resolve_xref(
+    xref_id: Annotated[str, typer.Argument(help="Canonical xref_id to inspect.")],
+    json_output: Annotated[bool, typer.Option("--json", help="Emit single-line JSON.")] = False,
+    db_path: Annotated[Path | None, typer.Option("--db", help="Override SQLite DB path.")] = None,
+) -> None:
+    """Resolve indexed artifacts and cross-reference edges for an xref_id."""
+    svc = _build_service(db_path)
+    try:
+        _emit(svc.resolve_xref(xref_id), as_json=json_output)
+    finally:
+        svc.close()
+
+
+@app.command("export-note")
+def export_note(
+    book_xref_id: Annotated[str, typer.Argument(help="Book xref_id to link from Obsidian.")],
+    overwrite: Annotated[bool, typer.Option("--overwrite", help="Allow overwriting.")] = False,
+    json_output: Annotated[bool, typer.Option("--json", help="Emit single-line JSON.")] = False,
+    db_path: Annotated[Path | None, typer.Option("--db", help="Override SQLite DB path.")] = None,
+) -> None:
+    """Create a new xref_id-linked reading hub note in Obsidian Nihon vault."""
+    svc = _build_service(db_path)
+    try:
+        res = svc.export_obsidian_reading_note(book_xref_id, overwrite=overwrite)
+        _emit(res, as_json=json_output)
+    except (ValueError, FileExistsError) as exc:
+        _emit({"ok": False, "error": str(exc)}, as_json=json_output)
+        raise typer.Exit(code=EXIT_INVALID_INPUT) from exc
+    except Exception as exc:
+        _emit({"ok": False, "error": str(exc)}, as_json=json_output)
+        raise typer.Exit(code=EXIT_RUNTIME_ERROR) from exc
+    finally:
+        svc.close()
 
 
 def main() -> None:
