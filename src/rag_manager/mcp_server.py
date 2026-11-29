@@ -62,12 +62,14 @@ def create_mcp_server(service: RagService) -> MCPServer:
         file_path: str,
         render_images: RenderImageMode = "auto",
         max_image_pages: int = 20,
+        profile: str | None = None,
         force: bool = False,
     ) -> dict[str, Any]:
         result = service.ingest_book(
             Path(file_path),
             render_images=render_images,
             max_image_pages=None if max_image_pages <= 0 else max_image_pages,
+            profile=profile,
             force=force,
         )
         return {"ok": True, "result": result.to_dict()}

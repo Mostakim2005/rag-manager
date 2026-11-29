@@ -11,7 +11,7 @@
   * Registry: `%USERPROFILE%\.local\share\ecosystem-registry.json` (`LOCAL_ECOSYSTEM_REGISTRY`)
   * Secrets: `%USERPROFILE%\.local\share\ecosystem-secrets.json` (`LOCAL_ECOSYSTEM_SECRETS`)
   * Service Port: `127.0.0.1:27130` (`http://127.0.0.1:27130`, MCP `http://127.0.0.1:27130/mcp`)
-  * Upstream Dependencies: Ollama `127.0.0.1:11434` (`embeddinggemma-2:440m` multimodal image+text primary; `270m` fallback), Obsidian Agent Manager `127.0.0.1:27125`, Obsidian Local REST API `https://127.0.0.1:27124`, AnkiConnect `127.0.0.1:8765`, DeepTutor `127.0.0.1:8001`, CLIProxyAPI `127.0.0.1:8317`, `ffmpeg.exe` / `ffprobe.exe` in `%USERPROFILE%\.local\bin`, Groq Whisper v3 (`GROQ_API_KEY`)
+  * Upstream Dependencies: Ollama `127.0.0.1:11434` (`embeddinggemma-2:440m` multimodal image+text primary), Obsidian Agent Manager `127.0.0.1:27125`, Obsidian Local REST API `https://127.0.0.1:27124`, AnkiConnect `127.0.0.1:8765`, DeepTutor `127.0.0.1:8001`, CLIProxyAPI `127.0.0.1:8317`, `ffmpeg.exe` / `ffprobe.exe` in `%USERPROFILE%\.local\bin`, Groq Whisper v3 (`GROQ_API_KEY`)
 
 ## 2. Verification & Build Commands (Mirrored in CI)
 *(GitHub Actions `.github/workflows/ci.yml` is the authoritative CI gate; lightweight local checks run with `uv` once source code is added.)*
@@ -36,4 +36,4 @@
 * **TRAP 2:** Never open a second writer to the SQLite index DB or omit WAL/busy_timeout pragmas — see `docs/DECISIONS_AND_TRAPS.md` -> `[TRAP: SQLite-WAL-Single-Writer-Only]`.
 * **TRAP 3:** Never silently overwrite files owned by Obsidian, GaussBoard, Mermaid Manager, or Anki — see `docs/DECISIONS_AND_TRAPS.md` -> `[TRAP: Canonical-Owner-No-Silent-Clobber]`.
 * **TRAP 4:** Never write JSON/YAML/config files with a UTF-8 BOM or commit `ecosystem-secrets.json` / `GROQ_API_KEY` — see `docs/DECISIONS_AND_TRAPS.md` -> `[TRAP: UTF8-No-BOM-And-Secret-Hygiene]`.
-* **TRAP 5:** Never flood local Ollama RAM/CPU with unconstrained concurrency (`OLLAMA_NUM_THREAD=6` matched to `RAG_MANAGER_OLLAMA_NUM_THREAD`, `MAX_LOADED_MODELS=1`, batch=4, 250 ms / 750 ms cooldown, `<4 GHz` power plan) — see `docs/DECISIONS_AND_TRAPS.md` -> `[TRAP: Ollama-Memory-And-Model-Thrashing]`.
+* **TRAP 5:** Never flood local Ollama RAM/CPU with unconstrained concurrency (`OLLAMA_NUM_THREAD=6` matched to `RAG_MANAGER_OLLAMA_NUM_THREAD`, `MAX_LOADED_MODELS=1`, `cool` default batch=4 / 250 ms or `balanced` batch=8 / 125 ms, `<4 GHz` power plan) — see `docs/DECISIONS_AND_TRAPS.md` -> `[TRAP: Ollama-Memory-And-Model-Thrashing]`.

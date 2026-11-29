@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from rag_manager.config import get_thermal_profile
 from rag_manager.connectors.books import RenderImageMode, compute_file_sha256, extract_book
 from rag_manager.db import IndexStore
 from rag_manager.embedder import OllamaMultimodalClient
@@ -27,6 +29,8 @@ class IngestResult:
     image_chunks: int
     total_chunks: int
     embedding_model: str
+    thermal_profile: str = "cool"
+    elapsed_seconds: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize ingestion result into a JSON-safe dictionary."""
@@ -42,6 +46,10 @@ class IngestResult:
             "image_chunks": self.image_chunks,
             "total_chunks": self.total_chunks,
             "embedding_model": self.embedding_model,
+            "thermal_profile": self.thermal_profile,
+            "elapsed_seconds": (
+                round(self.elapsed_seconds, 2) if self.elapsed_seconds is not None else None
+            ),
         }
 
 
@@ -54,11 +62,23 @@ def ingest_book_file(
     render_images: RenderImageMode = "auto",
     max_image_pages: int | None = 20,
     max_pages: int | None = None,
-    batch_size: int = 4,
+    profile: str | None = None,
+    batch_size: int | None = None,
+    delay_ms: int | None = None,
+    image_delay_ms: int | None = None,
     force: bool = False,
     progress_cb: Callable[[int, int, str], None] | None = None,
 ) -> IngestResult:
     """Ingest a PDF or EPUB book into SQLite WAL if new or changed."""
+    t0 = time.perf_counter()
+    prof = get_thermal_profile(profile) if profile is not None else None
+    resolved_profile = prof.name if prof is not None else "custom"
+    resolved_batch = batch_size if batch_size is not None else (prof.batch_size if prof else 4)
+    resolved_delay = delay_ms if delay_ms is not None else (prof.delay_ms if prof else None)
+    resolved_img_delay = (
+        image_delay_ms if image_delay_ms is not None else (prof.image_delay_ms if prof else None)
+    )
+
     resolved = path.resolve()
     if not resolved.is_file():
         raise FileNotFoundError(f"Book file not found: {resolved}")
@@ -85,6 +105,8 @@ def ingest_book_file(
                 image_chunks=0,
                 total_chunks=int(matched["chunk_count"]) if matched else 0,
                 embedding_model=embedder.model,
+                thermal_profile=resolved_profile,
+                elapsed_seconds=time.perf_counter() - t0,
             )
 
     payload = extract_book(
@@ -107,7 +129,7 @@ def ingest_book_file(
     vec_by_idx: dict[int, list[float]] = {}
 
     # Embed text chunks sequentially in bounded small batches with gentle cooldown.
-    step = max(batch_size, 1)
+    step = max(resolved_batch, 1)
     for pos in range(0, len(text_indices), step):
         group = text_indices[pos : pos + step]
         if progress_cb is not None:
@@ -115,6 +137,7 @@ def ingest_book_file(
         vecs = embedder.embed_texts(
             [payload.chunks[idx].text_content for idx in group],
             batch_size=step,
+            delay_ms=resolved_delay,
         )
         for idx, vec in zip(group, vecs, strict=True):
             vec_by_idx[idx] = vec
@@ -128,6 +151,7 @@ def ingest_book_file(
         vec_by_idx[idx] = embedder.embed_image(
             chunk.image_path.read_bytes(),
             caption_text=chunk.embed_prompt or chunk.text_content,
+            delay_ms=resolved_img_delay,
         )
 
     embeddings = [vec_by_idx[i] for i in range(total)]
@@ -151,4 +175,6 @@ def ingest_book_file(
         image_chunks=image_count,
         total_chunks=total,
         embedding_model=embedder.model,
+        thermal_profile=resolved_profile,
+        elapsed_seconds=time.perf_counter() - t0,
     )

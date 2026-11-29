@@ -72,6 +72,7 @@ class IngestBookRequest(BaseModel):
     render_images: RenderImageMode = "auto"
     max_image_pages: int = Field(default=20, ge=0)
     max_pages: int | None = Field(default=None, ge=1)
+    profile: str | None = None
     force: bool = False
 
 
@@ -161,6 +162,10 @@ def create_app(
     def get_stats() -> dict[str, Any]:
         return svc.stats()
 
+    @app.get("/v1/profiles")
+    def get_profiles() -> dict[str, Any]:
+        return svc.profiles()
+
     @app.post("/v1/search")
     def post_search(body: SearchRequest) -> dict[str, Any]:
         try:
@@ -182,6 +187,7 @@ def create_app(
                 render_images=body.render_images,
                 max_image_pages=None if body.max_image_pages <= 0 else body.max_image_pages,
                 max_pages=body.max_pages,
+                profile=body.profile,
                 force=body.force,
             )
             return {"ok": True, "result": result.to_dict()}

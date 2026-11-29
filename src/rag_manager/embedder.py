@@ -49,7 +49,7 @@ class OllamaMultimodalClient:
         self,
         base_url: str = "http://127.0.0.1:11434",
         model: str = "embeddinggemma-2:440m",
-        fallback_model: str = "embeddinggemma-2:270m",
+        fallback_model: str = "",
         num_thread: int = 6,
         delay_ms: int = 250,
         image_delay_ms: int = 750,
@@ -95,7 +95,7 @@ class OllamaMultimodalClient:
                 primary_model=self.model,
                 primary_ready=self.model in models,
                 fallback_model=self.fallback_model,
-                fallback_ready=self.fallback_model in models,
+                fallback_ready=bool(self.fallback_model and self.fallback_model in models),
             )
         except httpx.HTTPError as exc:
             return OllamaHealth(
@@ -141,15 +141,22 @@ class OllamaMultimodalClient:
         prompt = f"query: {cleaned}" if is_query else cleaned
         return self._post_embed({"model": self.model, "input": prompt})
 
-    def embed_texts(self, texts: list[str], *, batch_size: int = 4) -> list[list[float]]:
+    def embed_texts(
+        self,
+        texts: list[str],
+        *,
+        batch_size: int = 4,
+        delay_ms: int | None = None,
+    ) -> list[list[float]]:
         """Embed text chunks sequentially in bounded small batches with gentle CPU cooldown."""
         if not texts:
             return []
+        pause_ms = self.delay_ms if delay_ms is None else max(0, delay_ms)
         vectors: list[list[float]] = []
         step = max(batch_size, 1)
         for start in range(0, len(texts), step):
-            if start > 0 and self.delay_ms > 0:
-                time.sleep(self.delay_ms / 1000.0)
+            if start > 0 and pause_ms > 0:
+                time.sleep(pause_ms / 1000.0)
             batch = [" ".join(t.split()) or "empty" for t in texts[start : start + step]]
             vecs = self._post_embed_many({"model": self.model, "input": batch})
             if len(vecs) != len(batch):
@@ -159,10 +166,17 @@ class OllamaMultimodalClient:
             vectors.extend(vecs)
         return vectors
 
-    def embed_image(self, image_bytes: bytes, caption_text: str = "") -> list[float]:
+    def embed_image(
+        self,
+        image_bytes: bytes,
+        caption_text: str = "",
+        *,
+        delay_ms: int | None = None,
+    ) -> list[float]:
         """Embed a PNG/JPEG image (optionally paired with short caption text) via CLIP projector."""
-        if self.image_delay_ms > 0:
-            time.sleep(self.image_delay_ms / 1000.0)
+        pause_ms = self.image_delay_ms if delay_ms is None else max(0, delay_ms)
+        if pause_ms > 0:
+            time.sleep(pause_ms / 1000.0)
         b64 = base64.b64encode(image_bytes).decode("ascii")
         structured_input: dict[str, str] = {"image": b64}
         cleaned_caption = " ".join(caption_text.split())

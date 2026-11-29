@@ -14,7 +14,11 @@ from PIL import Image, ImageDraw
 from typer.testing import CliRunner
 
 from rag_manager.cli import app
-from rag_manager.config import load_ecosystem_registry, load_ecosystem_secrets
+from rag_manager.config import (
+    get_thermal_profile,
+    load_ecosystem_registry,
+    load_ecosystem_secrets,
+)
 from rag_manager.connectors.books import chunk_text, parse_book_filename
 from rag_manager.db import IndexStore
 from rag_manager.embedder import OllamaMultimodalClient
@@ -150,6 +154,36 @@ def test_embedder_applies_thermal_cooldown_delays(monkeypatch: pytest.MonkeyPatc
     assert len(vecs) == 5
     embedder.embed_image(b"pngbytes", caption_text="diagram")
     assert sleeps == [0.65, 1.5]
+
+
+def test_thermal_profiles_and_per_call_override(monkeypatch: pytest.MonkeyPatch) -> None:
+    cool = get_thermal_profile("cool")
+    balanced = get_thermal_profile("balanced")
+    assert cool.batch_size == 4 and cool.delay_ms == 250
+    assert balanced.batch_size == 8 and balanced.delay_ms == 125
+    with pytest.raises(ValueError, match="Unknown thermal profile"):
+        get_thermal_profile("turbo")
+
+    sleeps: list[float] = []
+    monkeypatch.setattr("rag_manager.embedder.time.sleep", lambda s: sleeps.append(s))
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/embed":
+            inp = json.loads(request.content.decode("utf-8")).get("input")
+            count = len(inp) if isinstance(inp, list) else 1
+            return httpx.Response(200, json={"embeddings": [[1.0, 0.0]] * count})
+        return httpx.Response(404)
+
+    client = httpx.Client(base_url="http://127.0.0.1:11434", transport=httpx.MockTransport(handler))
+    embedder = OllamaMultimodalClient(num_thread=6, delay_ms=250, image_delay_ms=750, client=client)
+    # 10 items with balanced batch=8 takes 2 batches -> exactly 1 sleep of 125ms
+    vecs = embedder.embed_texts(
+        [f"t{i}" for i in range(10)],
+        batch_size=balanced.batch_size,
+        delay_ms=balanced.delay_ms,
+    )
+    assert len(vecs) == 10
+    assert sleeps == [0.125]
 
 
 def test_parse_filename_and_chunking() -> None:

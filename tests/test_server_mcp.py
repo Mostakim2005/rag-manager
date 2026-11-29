@@ -124,12 +124,17 @@ def test_server_auth_origin_host_and_rest_flow(tmp_path: Path) -> None:
         assert r_unauth.status_code == 401
 
         auth_headers = {"Authorization": "Bearer test-secret-token"}
+        r_prof = client.get("/v1/profiles", headers=auth_headers)
+        assert r_prof.status_code == 200
+        assert set(r_prof.json()["profiles"]) == {"cool", "balanced"}
+
         r_ingest = client.post(
             "/v1/ingest/book",
             headers=auth_headers,
-            json={"file_path": str(epub_path)},
+            json={"file_path": str(epub_path), "profile": "balanced"},
         )
         assert r_ingest.status_code == 200
+        assert r_ingest.json()["result"]["thermal_profile"] == "balanced"
         xref_id = r_ingest.json()["result"]["xref_id"]
 
         r_search = client.post(

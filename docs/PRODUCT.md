@@ -14,10 +14,10 @@
 * **Verified By:** `tests/test_books_rag.py :: test_ingest_epub_incremental_and_hybrid_search`, `tests/test_books_rag.py :: test_ingest_pdf_renders_page_image`
 
 ### [FEATURE: Agent-Ready-JSON-CLI] | Aliases: rag-manager cli, json output, cli-hub, typer, exit codes
-> **1-Line Summary:** Exposes `serve`, `health`, `ingest-book`, `search`, `stats`, `resolve-xref`, and `export-note` via `rag-manager <cmd> --json` on `stdout` with diagnostics on `stderr` and deterministic exit codes (`0`/`1`/`2`/`3`).
+> **1-Line Summary:** Exposes `serve`, `health`, `profiles`, `ingest-book` (`--profile cool|balanced`), `search`, `stats`, `resolve-xref`, and `export-note` via `rag-manager <cmd> --json` on `stdout` with diagnostics on `stderr` and deterministic exit codes (`0`/`1`/`2`/`3`).
 * **User Intention:** Let AI coding agents, PowerShell scripts, `Server Manager`, and `cli-hub` workflows drive book ingestion, hybrid search, and service supervision headlessly.
 * **Links:** `[SUBSYSTEM: Zero-Context-Discovery-And-Bearer-Auth]`
-* **Verified By:** `tests/test_books_rag.py :: test_cli_stats_and_fts_search_json`
+* **Verified By:** `tests/test_books_rag.py :: test_cli_stats_and_fts_search_json`, `tests/test_books_rag.py :: test_thermal_profiles_and_per_call_override`
 
 ### [FEATURE: Alexandria-Books-Connector] | Aliases: alexandria books, pdf connector, epub connector, pypdfium2
 > **1-Line Summary:** Extracts text chunks and prioritized PNG page renders from `E:\Books` PDFs (`pypdfium2` + Pillow) and EPUBs (`zipfile` + BeautifulSoup) incrementally by SHA-256 content hash.

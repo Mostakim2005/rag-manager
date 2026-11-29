@@ -60,6 +60,7 @@ def _try_forward_ingest_to_running_server(
     render_images: RenderImageMode,
     max_image_pages: int,
     max_pages: int | None,
+    profile: str | None,
     force: bool,
 ) -> dict[str, Any] | None:
     """Forward writes to :27130 when online so SQLite keeps one writer (Trap 2)."""
@@ -79,6 +80,8 @@ def _try_forward_ingest_to_running_server(
         }
         if max_pages is not None:
             payload["max_pages"] = max_pages
+        if profile is not None:
+            payload["profile"] = profile
         resp = httpx.post(
             f"{base_url}/v1/ingest/book",
             json=payload,
@@ -138,6 +141,10 @@ def ingest_book(
         int | None,
         typer.Option("--max-pages", help="Optional cap on PDF pages to process."),
     ] = None,
+    profile: Annotated[
+        str | None,
+        typer.Option("--profile", help="Thermal profile: cool (default) or balanced."),
+    ] = None,
     force: Annotated[
         bool, typer.Option("--force", help="Re-index even if SHA-256 matches.")
     ] = False,
@@ -155,6 +162,7 @@ def ingest_book(
             render_images=render_images,
             max_image_pages=max_image_pages,
             max_pages=max_pages,
+            profile=profile,
             force=force,
         )
         if forwarded is not None:
@@ -185,7 +193,10 @@ def ingest_book(
             render_images=render_images,
             max_image_pages=None if max_image_pages <= 0 else max_image_pages,
             max_pages=max_pages,
-            batch_size=svc.config.embed_batch_size,
+            profile=profile or svc.config.thermal_profile,
+            batch_size=None if profile else svc.config.embed_batch_size,
+            delay_ms=None if profile else svc.embedder.delay_ms,
+            image_delay_ms=None if profile else svc.embedder.image_delay_ms,
             force=force,
             progress_cb=_log_progress,
         )
@@ -244,6 +255,18 @@ def stats(
     svc = _build_service(db_path)
     try:
         _emit(svc.stats(), as_json=json_output)
+    finally:
+        svc.close()
+
+
+@app.command()
+def profiles(
+    json_output: Annotated[bool, typer.Option("--json", help="Emit single-line JSON.")] = False,
+) -> None:
+    """List available thermal pacing profiles (cool default and balanced)."""
+    svc = _build_service(None)
+    try:
+        _emit(svc.profiles(), as_json=json_output)
     finally:
         svc.close()
 

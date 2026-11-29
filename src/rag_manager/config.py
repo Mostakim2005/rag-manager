@@ -6,7 +6,70 @@ import json
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
+
+ThermalProfileName = Literal["cool", "balanced"]
+
+
+@dataclass(frozen=True, slots=True)
+class ThermalProfile:
+    """Thermal and CPU pacing preset for Ollama embedding runs."""
+
+    name: ThermalProfileName
+    num_thread: int
+    batch_size: int
+    delay_ms: int
+    image_delay_ms: int
+    target_max_freq_mhz: int
+    description: str
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize profile into a JSON-safe dictionary."""
+        return {
+            "name": self.name,
+            "num_thread": self.num_thread,
+            "batch_size": self.batch_size,
+            "delay_ms": self.delay_ms,
+            "image_delay_ms": self.image_delay_ms,
+            "target_max_freq_mhz": self.target_max_freq_mhz,
+            "description": self.description,
+        }
+
+
+THERMAL_PROFILES: dict[ThermalProfileName, ThermalProfile] = {
+    "cool": ThermalProfile(
+        name="cool",
+        num_thread=6,
+        batch_size=4,
+        delay_ms=250,
+        image_delay_ms=750,
+        target_max_freq_mhz=3850,
+        description=(
+            "Default ~55 C profile: 6 threads, micro-batch 4, 250ms text / 750ms image rest."
+        ),
+    ),
+    "balanced": ThermalProfile(
+        name="balanced",
+        num_thread=6,
+        batch_size=8,
+        delay_ms=125,
+        image_delay_ms=450,
+        target_max_freq_mhz=3950,
+        description=(
+            "Faster <65 C profile: 6 threads, batch 8, trimmed 125ms text / 450ms image rest."
+        ),
+    ),
+}
+
+
+def get_thermal_profile(name: str) -> ThermalProfile:
+    """Look up a thermal profile by name, raising ValueError if unknown."""
+    key = name.strip().lower()
+    for prof_name, profile in THERMAL_PROFILES.items():
+        if prof_name == key:
+            return profile
+    valid = ", ".join(THERMAL_PROFILES)
+    raise ValueError(f"Unknown thermal profile '{name}' (expected: {valid})")
 
 
 def _default_registry_candidates() -> list[Path]:
@@ -64,7 +127,8 @@ class RagConfig:
     cache_dir: Path
     ollama_url: str = "http://127.0.0.1:11434"
     primary_embedding_model: str = "embeddinggemma-2:440m"
-    fallback_embedding_model: str = "embeddinggemma-2:270m"
+    fallback_embedding_model: str = ""
+    thermal_profile: ThermalProfileName = "cool"
     embed_num_thread: int = 6
     embed_batch_size: int = 4
     embed_delay_ms: int = 250
@@ -92,11 +156,7 @@ class RagConfig:
             str(ollama_cfg.get("primaryEmbeddingModel", "embeddinggemma-2:440m")),
         )
         models = ollama_cfg.get("models", [])
-        fallback_model = (
-            str(models[1])
-            if isinstance(models, list) and len(models) > 1
-            else "embeddinggemma-2:270m"
-        )
+        fallback_model = str(models[1]) if isinstance(models, list) and len(models) > 1 else ""
 
         db_env = os.environ.get("RAG_MANAGER_DB_PATH")
         db_path = Path(db_env) if db_env else (root / "data" / "rag_manager.sqlite3")
@@ -111,10 +171,18 @@ class RagConfig:
         obs_raw = obs_cfg.get("vaultPath") if isinstance(obs_cfg, dict) else None
         obsidian_vault_path = Path(str(obs_raw)) if obs_raw else None
 
-        num_thread = max(1, int(os.environ.get("RAG_MANAGER_OLLAMA_NUM_THREAD", "6")))
-        batch_size = max(1, int(os.environ.get("RAG_MANAGER_EMBED_BATCH_SIZE", "4")))
-        delay_ms = max(0, int(os.environ.get("RAG_MANAGER_EMBED_DELAY_MS", "250")))
-        image_delay_ms = max(0, int(os.environ.get("RAG_MANAGER_IMAGE_EMBED_DELAY_MS", "750")))
+        profile = get_thermal_profile(os.environ.get("RAG_MANAGER_THERMAL_PROFILE", "cool"))
+        num_thread = max(
+            1, int(os.environ.get("RAG_MANAGER_OLLAMA_NUM_THREAD", str(profile.num_thread)))
+        )
+        batch_size = max(
+            1, int(os.environ.get("RAG_MANAGER_EMBED_BATCH_SIZE", str(profile.batch_size)))
+        )
+        delay_ms = max(0, int(os.environ.get("RAG_MANAGER_EMBED_DELAY_MS", str(profile.delay_ms))))
+        image_delay_ms = max(
+            0,
+            int(os.environ.get("RAG_MANAGER_IMAGE_EMBED_DELAY_MS", str(profile.image_delay_ms))),
+        )
 
         return cls(
             project_root=root,
@@ -123,6 +191,7 @@ class RagConfig:
             ollama_url=ollama_url,
             primary_embedding_model=primary_model,
             fallback_embedding_model=fallback_model,
+            thermal_profile=profile.name,
             embed_num_thread=num_thread,
             embed_batch_size=batch_size,
             embed_delay_ms=delay_ms,

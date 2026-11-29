@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from rag_manager import __version__
-from rag_manager.config import RagConfig
+from rag_manager.config import THERMAL_PROFILES, RagConfig
 from rag_manager.connectors.books import RenderImageMode
 from rag_manager.connectors.notes import extract_text_artifact
 from rag_manager.db import IndexStore
@@ -64,6 +64,14 @@ class RagService:
         """Return indexed artifacts, chunks, and modality counts."""
         return {"ok": True, "database": self.store.stats()}
 
+    def profiles(self) -> dict[str, Any]:
+        """List available thermal pacing profiles and active default."""
+        return {
+            "ok": True,
+            "default_profile": self.config.thermal_profile,
+            "profiles": {name: prof.to_dict() for name, prof in THERMAL_PROFILES.items()},
+        }
+
     def search(
         self,
         query: str,
@@ -110,10 +118,23 @@ class RagService:
         render_images: RenderImageMode = "auto",
         max_image_pages: int | None = 20,
         max_pages: int | None = None,
+        profile: str | None = None,
         force: bool = False,
     ) -> IngestResult:
         """Ingest or skip a PDF/EPUB book under the single-writer lock."""
         with self._write_lock:
+            if profile is not None:
+                return ingest_book_file(
+                    file_path,
+                    store=self.store,
+                    embedder=self.embedder,
+                    cache_dir=self.config.cache_dir,
+                    render_images=render_images,
+                    max_image_pages=max_image_pages,
+                    max_pages=max_pages,
+                    profile=profile,
+                    force=force,
+                )
             return ingest_book_file(
                 file_path,
                 store=self.store,
@@ -122,7 +143,10 @@ class RagService:
                 render_images=render_images,
                 max_image_pages=max_image_pages,
                 max_pages=max_pages,
+                profile=self.config.thermal_profile,
                 batch_size=self.config.embed_batch_size,
+                delay_ms=self.embedder.delay_ms,
+                image_delay_ms=self.embedder.image_delay_ms,
                 force=force,
             )
 
