@@ -36,4 +36,4 @@
 * **TRAP 2:** Never open a second writer to the SQLite index DB or omit WAL/busy_timeout pragmas — see `docs/DECISIONS_AND_TRAPS.md` -> `[TRAP: SQLite-WAL-Single-Writer-Only]`.
 * **TRAP 3:** Never silently overwrite files owned by Obsidian, GaussBoard, Mermaid Manager, or Anki — see `docs/DECISIONS_AND_TRAPS.md` -> `[TRAP: Canonical-Owner-No-Silent-Clobber]`.
 * **TRAP 4:** Never write JSON/YAML/config files with a UTF-8 BOM or commit `ecosystem-secrets.json` / `GROQ_API_KEY` — see `docs/DECISIONS_AND_TRAPS.md` -> `[TRAP: UTF8-No-BOM-And-Secret-Hygiene]`.
-* **TRAP 5:** Never flood local Ollama RAM/CPU with unconstrained concurrency (`OLLAMA_NUM_THREAD=2`, `MAX_LOADED_MODELS=1`, batch=4, 650 ms / 1500 ms cooldown) — see `docs/DECISIONS_AND_TRAPS.md` -> `[TRAP: Ollama-Memory-And-Model-Thrashing]`.
+* **TRAP 5:** Never flood local Ollama RAM/CPU with unconstrained concurrency (`OLLAMA_NUM_THREAD=6` matched to `RAG_MANAGER_OLLAMA_NUM_THREAD`, `MAX_LOADED_MODELS=1`, batch=4, 250 ms / 750 ms cooldown, `<4 GHz` power plan) — see `docs/DECISIONS_AND_TRAPS.md` -> `[TRAP: Ollama-Memory-And-Model-Thrashing]`.

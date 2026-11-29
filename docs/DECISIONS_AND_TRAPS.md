@@ -96,8 +96,8 @@ flowchart LR
   * `src/rag_manager/config.py :: load_ecosystem_secrets`
 
 ### [TRAP: Ollama-Memory-And-Model-Thrashing] | Aliases: embeddinggemma-2, OLLAMA_NUM_THREAD, MAX_LOADED_MODELS, OOM
-> **1-Line Summary:** Bound concurrent Ollama embedding requests, throttle CPU (`OLLAMA_NUM_THREAD=2`, batch=4, 650 ms text / 1500 ms image cooldown), and honor `MAX_LOADED_MODELS=1` so bulk indexing `E:\Books` keeps Ryzen temperatures lower and never evicts active chat models unpredictably.
-* **Strict Rule:** **NEVER** fire unbounded parallel `asyncio.gather` embedding batches at `127.0.0.1:11434`. Use sequential micro-batches (`batch_size=4`), generous thermal cooldown (`delay_ms=650`, `image_delay_ms=1500`), and `num_thread=2`.
-* **Why This Trap Exists (Plain English):** Continuous AVX2 embedding on Ryzen APUs with boost active heat-soaks CPU cores to 80–85 °C unless bursts are short and paired with real inter-batch cooling pauses.
+> **1-Line Summary:** Spread Ollama across 6 threads (`OLLAMA_NUM_THREAD=6`, leaving 50% headroom on 12-thread CPUs) paired with `<4 GHz` boost caps (`PROCFREQMAX=3850`), `batch=4`, and `250 ms` / `750 ms` cooldowns so Ryzen temperatures stay below 75 °C and active chat models aren't evicted.
+* **Strict Rule:** **NEVER** fire unbounded parallel `asyncio.gather` embedding batches at `127.0.0.1:11434`, and keep `RAG_MANAGER_OLLAMA_NUM_THREAD` matched to `OLLAMA_NUM_THREAD` (`6`) to avoid `1.36 s` runner reloads. Use sequential micro-batches (`batch_size=4`) with cooldowns (`delay_ms=250`, `image_delay_ms=750`).
+* **Why This Trap Exists (Plain English):** Pushing 2 boosted threads past `4.4 GHz` heat-soaks CPU cores to 80–85 °C, whereas spreading work across 6 cores under `<4 GHz` drops per-core voltage/temperature while running faster overall and leaving 50% CPU headroom.
 * **Protected Code Anchors:**
   * `src/rag_manager/embedder.py :: OllamaMultimodalClient`

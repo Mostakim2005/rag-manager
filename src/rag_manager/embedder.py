@@ -50,9 +50,9 @@ class OllamaMultimodalClient:
         base_url: str = "http://127.0.0.1:11434",
         model: str = "embeddinggemma-2:440m",
         fallback_model: str = "embeddinggemma-2:270m",
-        num_thread: int = 2,
-        delay_ms: int = 650,
-        image_delay_ms: int = 1500,
+        num_thread: int = 6,
+        delay_ms: int = 250,
+        image_delay_ms: int = 750,
         timeout_seconds: float = 120.0,
         client: httpx.Client | None = None,
     ) -> None:
