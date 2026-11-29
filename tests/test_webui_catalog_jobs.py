@@ -287,3 +287,17 @@ def test_webui_routes_ui_token_and_page_image_assets(tmp_path: Path) -> None:
             ]
             == 2
         )
+
+
+def test_pipeline_honors_inter_batch_delay(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    svc, _, _ = _setup_env(tmp_path)
+    long_epub = svc.config.books_root / "Learning" / "Long Batch Book - Doe.epub"  # type: ignore[operator]
+    long_text = " ".join(f"concept{i} memory circuit voltage analysis theorem." for i in range(450))
+    _write_epub(long_epub, long_text)
+
+    sleeps: list[float] = []
+    monkeypatch.setattr("rag_manager.ingest.pipeline.time.sleep", lambda s: sleeps.append(s))
+
+    res = svc.ingest_book(long_epub, profile="balanced")
+    assert res.text_chunks > 8
+    assert sleeps.count(0.125) == (res.text_chunks - 1) // 8

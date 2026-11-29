@@ -152,15 +152,19 @@ def ingest_book_file(
 
     # Embed text chunks sequentially in bounded small batches with gentle cooldown.
     step = max(resolved_batch, 1)
+    pause_ms = embedder.delay_ms if resolved_delay is None else max(0, resolved_delay)
     for pos in range(0, len(text_indices), step):
         _wait_if_paused_or_cancelled(pause_event, cancel_event)
+        if pos > 0 and pause_ms > 0:
+            time.sleep(pause_ms / 1000.0)
+            _wait_if_paused_or_cancelled(pause_event, cancel_event)
         group = text_indices[pos : pos + step]
         if progress_cb is not None:
             progress_cb(min(pos + len(group), total), total, "text")
         vecs = embedder.embed_texts(
             [payload.chunks[idx].text_content for idx in group],
             batch_size=step,
-            delay_ms=resolved_delay,
+            delay_ms=0,
         )
         for idx, vec in zip(group, vecs, strict=True):
             vec_by_idx[idx] = vec
