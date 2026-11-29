@@ -22,7 +22,7 @@
 * **Smoke Test:** `uv run rag-manager health --json`
 * **Structure & Doc Checks:** Validate `docs/*.md` search-first `### [TYPE: Slug]` headers and UTF-8 without BOM JSON parity
 
-* **Server Supervision Rule:** Never run external local servers (`Ollama`, `RAG Manager`, etc.) as pinned Antigravity background daemon tasks; start and stop them externally through `Server Manager` (`server-manager start|stop reg-ollama|reg-ragmanager` or `ServerManager.exe`).
+* **Server Supervision Rule:** Never use an agent background task (`IsDaemon=true`) to keep persistent servers (`Ollama`, `RAG Manager`, etc.) alive across the user's session; launch and stop persistent servers externally via `Server Manager` (`server-manager start|stop reg-ollama|reg-ragmanager`, `ServerManager.exe`, or batch/PowerShell scripts). Temporary server bring-up strictly inside a finite test/feedback loop that shuts down when finished is allowed.
 
 ## 3. Repository Directory Structure & Conventions
 * `.github/workflows/` - GitHub Actions CI (`ci.yml` with patch-ready failure report artifact).
