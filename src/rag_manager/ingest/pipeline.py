@@ -54,7 +54,7 @@ def ingest_book_file(
     render_images: RenderImageMode = "auto",
     max_image_pages: int | None = 20,
     max_pages: int | None = None,
-    batch_size: int = 8,
+    batch_size: int = 4,
     force: bool = False,
     progress_cb: Callable[[int, int, str], None] | None = None,
 ) -> IngestResult:

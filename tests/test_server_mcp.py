@@ -81,7 +81,7 @@ def _make_test_service(tmp_path: Path) -> RagService:
     return RagService(
         cfg,
         store=IndexStore(cfg.db_path),
-        embedder=OllamaMultimodalClient(delay_ms=0, client=client),
+        embedder=OllamaMultimodalClient(delay_ms=0, image_delay_ms=0, client=client),
     )
 
 

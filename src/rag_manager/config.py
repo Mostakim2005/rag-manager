@@ -66,8 +66,9 @@ class RagConfig:
     primary_embedding_model: str = "embeddinggemma-2:440m"
     fallback_embedding_model: str = "embeddinggemma-2:270m"
     embed_num_thread: int = 2
-    embed_batch_size: int = 8
-    embed_delay_ms: int = 100
+    embed_batch_size: int = 4
+    embed_delay_ms: int = 650
+    embed_image_delay_ms: int = 1500
     books_root: Path | None = None
     obsidian_vault_path: Path | None = None
     registry: dict[str, Any] = field(default_factory=dict)
@@ -111,8 +112,9 @@ class RagConfig:
         obsidian_vault_path = Path(str(obs_raw)) if obs_raw else None
 
         num_thread = max(1, int(os.environ.get("RAG_MANAGER_OLLAMA_NUM_THREAD", "2")))
-        batch_size = max(1, int(os.environ.get("RAG_MANAGER_EMBED_BATCH_SIZE", "8")))
-        delay_ms = max(0, int(os.environ.get("RAG_MANAGER_EMBED_DELAY_MS", "100")))
+        batch_size = max(1, int(os.environ.get("RAG_MANAGER_EMBED_BATCH_SIZE", "4")))
+        delay_ms = max(0, int(os.environ.get("RAG_MANAGER_EMBED_DELAY_MS", "650")))
+        image_delay_ms = max(0, int(os.environ.get("RAG_MANAGER_IMAGE_EMBED_DELAY_MS", "1500")))
 
         return cls(
             project_root=root,
@@ -124,6 +126,7 @@ class RagConfig:
             embed_num_thread=num_thread,
             embed_batch_size=batch_size,
             embed_delay_ms=delay_ms,
+            embed_image_delay_ms=image_delay_ms,
             books_root=books_root,
             obsidian_vault_path=obsidian_vault_path,
             registry=registry,

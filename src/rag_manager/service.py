@@ -35,6 +35,7 @@ class RagService:
             fallback_model=self.config.fallback_embedding_model,
             num_thread=self.config.embed_num_thread,
             delay_ms=self.config.embed_delay_ms,
+            image_delay_ms=self.config.embed_image_delay_ms,
         )
         self._write_lock = threading.Lock()
 

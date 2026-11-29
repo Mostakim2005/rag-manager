@@ -49,6 +49,7 @@ def _build_service(db_path: Path | None) -> RagService:
             fallback_model=cfg.fallback_embedding_model,
             num_thread=cfg.embed_num_thread,
             delay_ms=cfg.embed_delay_ms,
+            image_delay_ms=cfg.embed_image_delay_ms,
         ),
     )
 

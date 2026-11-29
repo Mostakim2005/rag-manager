@@ -9,6 +9,7 @@ from pathlib import Path
 import httpx
 import numpy as np
 import pypdfium2 as pdfium
+import pytest
 from PIL import Image, ImageDraw
 from typer.testing import CliRunner
 
@@ -124,10 +125,31 @@ def test_embedder_forwards_num_thread_option() -> None:
         return httpx.Response(404)
 
     client = httpx.Client(base_url="http://127.0.0.1:11434", transport=httpx.MockTransport(handler))
-    embedder = OllamaMultimodalClient(num_thread=2, delay_ms=0, client=client)
+    embedder = OllamaMultimodalClient(num_thread=2, delay_ms=0, image_delay_ms=0, client=client)
     vec = embedder.embed_text("hello")
     assert len(vec) == 2
     assert seen[0]["options"] == {"num_thread": 2}
+
+
+def test_embedder_applies_thermal_cooldown_delays(monkeypatch: pytest.MonkeyPatch) -> None:
+    sleeps: list[float] = []
+    monkeypatch.setattr("rag_manager.embedder.time.sleep", lambda s: sleeps.append(s))
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/embed":
+            inp = json.loads(request.content.decode("utf-8")).get("input")
+            count = len(inp) if isinstance(inp, list) else 1
+            return httpx.Response(200, json={"embeddings": [[1.0, 0.0]] * count})
+        return httpx.Response(404)
+
+    client = httpx.Client(base_url="http://127.0.0.1:11434", transport=httpx.MockTransport(handler))
+    embedder = OllamaMultimodalClient(
+        num_thread=2, delay_ms=650, image_delay_ms=1500, client=client
+    )
+    vecs = embedder.embed_texts(["a", "b", "c", "d", "e"], batch_size=4)
+    assert len(vecs) == 5
+    embedder.embed_image(b"pngbytes", caption_text="diagram")
+    assert sleeps == [0.65, 1.5]
 
 
 def test_parse_filename_and_chunking() -> None:

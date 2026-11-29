@@ -96,8 +96,8 @@ flowchart LR
   * `src/rag_manager/config.py :: load_ecosystem_secrets`
 
 ### [TRAP: Ollama-Memory-And-Model-Thrashing] | Aliases: embeddinggemma-2, OLLAMA_NUM_THREAD, MAX_LOADED_MODELS, OOM
-> **1-Line Summary:** Bound concurrent Ollama embedding requests, throttle CPU (`OLLAMA_NUM_THREAD=2`, batch=8, 100 ms cooldown), and honor `MAX_LOADED_MODELS=1` so bulk indexing `E:\Books` stays gentle on Windows and never evicts active chat models unpredictably.
-* **Strict Rule:** **NEVER** fire unbounded parallel `asyncio.gather` embedding batches at `127.0.0.1:11434`. Use sequential small batches (`batch_size=8`), gentle cooldown (`delay_ms=100`), and `num_thread=2`.
-* **Why This Trap Exists (Plain English):** Rendering and embedding textbook pages through multimodal `embeddinggemma-2:440m` on CPU saturates system threads and stalls Windows/DeepTutor responsiveness unless throttled cleanly.
+> **1-Line Summary:** Bound concurrent Ollama embedding requests, throttle CPU (`OLLAMA_NUM_THREAD=2`, batch=4, 650 ms text / 1500 ms image cooldown), and honor `MAX_LOADED_MODELS=1` so bulk indexing `E:\Books` keeps Ryzen temperatures lower and never evicts active chat models unpredictably.
+* **Strict Rule:** **NEVER** fire unbounded parallel `asyncio.gather` embedding batches at `127.0.0.1:11434`. Use sequential micro-batches (`batch_size=4`), generous thermal cooldown (`delay_ms=650`, `image_delay_ms=1500`), and `num_thread=2`.
+* **Why This Trap Exists (Plain English):** Continuous AVX2 embedding on Ryzen APUs with boost active heat-soaks CPU cores to 80–85 °C unless bursts are short and paired with real inter-batch cooling pauses.
 * **Protected Code Anchors:**
   * `src/rag_manager/embedder.py :: OllamaMultimodalClient`

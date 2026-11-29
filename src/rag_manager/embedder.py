@@ -51,7 +51,8 @@ class OllamaMultimodalClient:
         model: str = "embeddinggemma-2:440m",
         fallback_model: str = "embeddinggemma-2:270m",
         num_thread: int = 2,
-        delay_ms: int = 100,
+        delay_ms: int = 650,
+        image_delay_ms: int = 1500,
         timeout_seconds: float = 120.0,
         client: httpx.Client | None = None,
     ) -> None:
@@ -60,6 +61,7 @@ class OllamaMultimodalClient:
         self.fallback_model = fallback_model
         self.num_thread = max(1, num_thread)
         self.delay_ms = max(0, delay_ms)
+        self.image_delay_ms = max(0, image_delay_ms)
         self._lock = threading.Lock()
         self._owns_client = client is None
         self._client = client or httpx.Client(base_url=self.base_url, timeout=timeout_seconds)
@@ -139,7 +141,7 @@ class OllamaMultimodalClient:
         prompt = f"query: {cleaned}" if is_query else cleaned
         return self._post_embed({"model": self.model, "input": prompt})
 
-    def embed_texts(self, texts: list[str], *, batch_size: int = 8) -> list[list[float]]:
+    def embed_texts(self, texts: list[str], *, batch_size: int = 4) -> list[list[float]]:
         """Embed text chunks sequentially in bounded small batches with gentle CPU cooldown."""
         if not texts:
             return []
@@ -159,8 +161,8 @@ class OllamaMultimodalClient:
 
     def embed_image(self, image_bytes: bytes, caption_text: str = "") -> list[float]:
         """Embed a PNG/JPEG image (optionally paired with short caption text) via CLIP projector."""
-        if self.delay_ms > 0:
-            time.sleep(self.delay_ms / 1000.0)
+        if self.image_delay_ms > 0:
+            time.sleep(self.image_delay_ms / 1000.0)
         b64 = base64.b64encode(image_bytes).decode("ascii")
         structured_input: dict[str, str] = {"image": b64}
         cleaned_caption = " ".join(caption_text.split())
