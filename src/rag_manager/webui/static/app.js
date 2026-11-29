@@ -1,0 +1,534 @@
+(function () {
+  "use strict";
+
+  const uiToken = document.querySelector('meta[name="rag-ui-token"]')?.content || "";
+  const state = {
+    offset: 0,
+    limit: 60,
+    totalMatched: 0,
+    books: [],
+    selected: new Set(),
+    pollTimer: null,
+  };
+
+  function el(tag, className, text) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined && text !== null) node.textContent = String(text);
+    return node;
+  }
+
+  function showToast(msg) {
+    const region = document.getElementById("toast-region");
+    const box = el("div", "toast", msg);
+    region.appendChild(box);
+    setTimeout(() => box.remove(), 4500);
+  }
+
+  async function apiFetch(url, options = {}) {
+    const headers = Object.assign(
+      { Authorization: `Bearer ${uiToken}` },
+      options.headers || {}
+    );
+    const resp = await fetch(url, Object.assign({}, options, { headers }));
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      throw new Error(data.detail || data.error || `HTTP ${resp.status}`);
+    }
+    return data;
+  }
+
+  function applyTheme(theme) {
+    document.documentElement.setAttribute("data-theme", theme);
+    localStorage.setItem("rag_theme", theme);
+    document.getElementById("theme-toggle").textContent =
+      theme === "dark" ? "Light Mode" : "Dark Mode";
+  }
+
+  function initTheme() {
+    const saved = localStorage.getItem("rag_theme");
+    const preferred =
+      saved || (window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+    applyTheme(preferred);
+    document.getElementById("theme-toggle").addEventListener("click", () => {
+      const curr = document.documentElement.getAttribute("data-theme");
+      applyTheme(curr === "dark" ? "light" : "dark");
+    });
+  }
+
+  function initTabs() {
+    document.querySelectorAll(".tab-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const target = btn.getAttribute("data-tab");
+        document.querySelectorAll(".tab-btn").forEach((b) => {
+          const active = b === btn;
+          b.classList.toggle("active", active);
+          b.setAttribute("aria-selected", active ? "true" : "false");
+        });
+        document.querySelectorAll(".tab-panel").forEach((panel) => {
+          const active = panel.id === `tab-${target}`;
+          panel.classList.toggle("active", active);
+          panel.hidden = !active;
+        });
+      });
+    });
+  }
+
+  function formatBytes(bytes) {
+    if (!bytes) return "0 MB";
+    const mb = bytes / (1024 * 1024);
+    if (mb < 1024) return `${mb.toFixed(1)} MB`;
+    return `${(mb / 1024).toFixed(2)} GB`;
+  }
+
+  async function refreshHealth() {
+    try {
+      const h = await fetch("/health").then((r) => r.json());
+      const pill = document.getElementById("ollama-pill");
+      const text = document.getElementById("ollama-pill-text");
+      if (h.ok) {
+        pill.className = "pill pill-ok";
+        text.textContent = `Ollama: ${h.ollama.primary_model} ready`;
+      } else {
+        pill.className = "pill pill-err";
+        text.textContent = "Ollama offline (:11434)";
+      }
+
+      const db = h.database || {};
+      document.getElementById("kpi-db-size").textContent = formatBytes(h.db_size_bytes || 0);
+      const imgs = (db.modalities && db.modalities.page_image) || 0;
+      document.getElementById("kpi-chunks-sub").textContent =
+        `${db.chunks || 0} chunks (${imgs} PNG pages)`;
+
+      const pp = h.power_plan || {};
+      const sel = document.getElementById("power-plan-select");
+      if (pp.preset) {
+        sel.value = pp.preset;
+      }
+      sel.disabled = !pp.supported;
+    } catch (err) {
+      showToast(`Health check failed: ${err.message}`);
+    }
+  }
+
+  async function refreshCatalog() {
+    const q = document.getElementById("filter-q").value.trim();
+    const domain = document.getElementById("filter-domain").value;
+    const fmt = document.getElementById("filter-format").value;
+    const status = document.getElementById("filter-status").value;
+    const params = new URLSearchParams({
+      q,
+      domain,
+      format: fmt,
+      status,
+      limit: String(state.limit),
+      offset: String(state.offset),
+    });
+
+    const data = await apiFetch(`/v1/catalog?${params.toString()}`);
+    const summary = data.summary || {};
+    document.getElementById("kpi-total-books").textContent = String(summary.total_books || 0);
+    document.getElementById("kpi-embedded").textContent = String(
+      (summary.embedded || 0) + (summary.modified || 0)
+    );
+    document.getElementById("kpi-unembedded").textContent = String(summary.not_embedded || 0);
+
+    const domSel = document.getElementById("filter-domain");
+    if (domSel.options.length <= 1 && Array.isArray(data.domains)) {
+      data.domains.forEach((d) => {
+        const opt = document.createElement("option");
+        opt.value = d.domain;
+        opt.textContent = `${d.domain} (${d.embedded}/${d.total})`;
+        domSel.appendChild(opt);
+      });
+    }
+
+    state.books = data.books || [];
+    state.totalMatched = data.total_matched || 0;
+    renderCatalogRows();
+  }
+
+  function statusBadge(book) {
+    if (book.embed_status === "embedded") {
+      return el("span", "badge badge-embedded", `Embedded (${book.chunk_count})`);
+    }
+    if (book.embed_status === "modified") {
+      return el("span", "badge badge-modified", "Modified");
+    }
+    return el("span", "badge badge-unembedded", "Not Embedded");
+  }
+
+  function updateSelectionButton() {
+    const btn = document.getElementById("btn-queue-selected");
+    btn.textContent = `Queue Selected (${state.selected.size})`;
+    btn.disabled = state.selected.size === 0;
+  }
+
+  function renderCatalogRows() {
+    const tbody = document.getElementById("catalog-tbody");
+    tbody.innerHTML = "";
+    if (!state.books.length) {
+      const tr = el("tr");
+      const td = el("td", "empty-cell", "No books match the current filters.");
+      td.colSpan = 6;
+      tr.appendChild(td);
+      tbody.appendChild(tr);
+    } else {
+      state.books.forEach((book) => {
+        const tr = el("tr");
+
+        const tdChk = el("td");
+        const chk = document.createElement("input");
+        chk.type = "checkbox";
+        chk.checked = state.selected.has(book.file_path);
+        chk.setAttribute("aria-label", `Select ${book.title}`);
+        chk.addEventListener("change", () => {
+          if (chk.checked) state.selected.add(book.file_path);
+          else state.selected.delete(book.file_path);
+          updateSelectionButton();
+        });
+        tdChk.appendChild(chk);
+
+        const tdTitle = el("td");
+        tdTitle.appendChild(el("div", "book-title", book.title));
+        tdTitle.appendChild(el("div", "book-author", book.author));
+
+        const tdDomain = el("td");
+        tdDomain.appendChild(el("div", "", book.domain));
+        tdDomain.appendChild(el("div", "book-author", book.subfolder));
+
+        const tdFmt = el("td", "", `${book.format} · ${book.size_str}`);
+        const tdStatus = el("td");
+        tdStatus.appendChild(statusBadge(book));
+
+        const tdAct = el("td");
+        const actWrap = el("div", "row-actions");
+        const btnEmbed = el(
+          "button",
+          "btn btn-secondary btn-sm",
+          book.embed_status === "embedded" ? "Re-Embed" : "Embed"
+        );
+        btnEmbed.type = "button";
+        btnEmbed.addEventListener("click", () =>
+          enqueuePaths([book.file_path], book.embed_status === "embedded")
+        );
+        actWrap.appendChild(btnEmbed);
+
+        if (book.xref_id) {
+          const btnObs = el("button", "btn btn-ghost btn-sm", "Obsidian Hub");
+          btnObs.type = "button";
+          btnObs.addEventListener("click", () => exportObsidianHub(book.xref_id));
+          actWrap.appendChild(btnObs);
+        }
+        tdAct.appendChild(actWrap);
+
+        tr.append(tdChk, tdTitle, tdDomain, tdFmt, tdStatus, tdAct);
+        tbody.appendChild(tr);
+      });
+    }
+
+    const startIdx = state.totalMatched === 0 ? 0 : state.offset + 1;
+    const endIdx = Math.min(state.offset + state.limit, state.totalMatched);
+    document.getElementById("catalog-count").textContent =
+      `Showing ${startIdx}–${endIdx} of ${state.totalMatched} matching books`;
+    document.getElementById("btn-prev").disabled = state.offset === 0;
+    document.getElementById("btn-next").disabled = state.offset + state.limit >= state.totalMatched;
+    updateSelectionButton();
+  }
+
+  async function enqueuePaths(filePaths, force = false) {
+    const profile = document.getElementById("ingest-profile").value;
+    const renderImages = document.getElementById("ingest-images").value;
+    const maxPages = Number(document.getElementById("ingest-max-pages").value || 0);
+    try {
+      const res = await apiFetch("/v1/jobs/enqueue", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          file_paths: filePaths,
+          profile,
+          render_images: renderImages,
+          max_image_pages: maxPages,
+          force,
+        }),
+      });
+      showToast(`Queued ${res.enqueued.length} book(s) on "${profile}" profile.`);
+      state.selected.clear();
+      document.getElementById("chk-all").checked = false;
+      renderQueueState(res);
+      renderCatalogRows();
+      ensurePolling();
+    } catch (err) {
+      showToast(`Queue failed: ${err.message}`);
+    }
+  }
+
+  async function exportObsidianHub(xrefId) {
+    try {
+      const res = await apiFetch(`/v1/xref/${encodeURIComponent(xrefId)}/export-note`, {
+        method: "POST",
+      });
+      showToast(`Created Obsidian hub: ${res.note_path}`);
+    } catch (err) {
+      showToast(`Export note: ${err.message}`);
+    }
+  }
+
+  function renderQueueState(data) {
+    const active = data.active;
+    const queued = data.queued || [];
+    const history = data.history || [];
+
+    const activeBox = document.getElementById("active-job-box");
+    const btnPause = document.getElementById("btn-pause");
+    const btnResume = document.getElementById("btn-resume");
+    const btnCancel = document.getElementById("btn-cancel");
+    const btnClear = document.getElementById("btn-clear-queue");
+
+    if (active) {
+      activeBox.hidden = false;
+      document.getElementById("active-job-title").textContent =
+        `${active.title} (${active.profile})`;
+      document.getElementById("active-job-badge").textContent = active.status;
+      const pct = active.total_chunks
+        ? Math.min(100, Math.round((active.current_chunk / active.total_chunks) * 100))
+        : 0;
+      const eta = active.eta_seconds !== null ? ` · ETA ${Math.round(active.eta_seconds)}s` : "";
+      document.getElementById("active-job-stats").textContent =
+        `${active.current_chunk} / ${active.total_chunks} chunks (${pct}%)${eta}`;
+      document.getElementById("active-job-fill").style.width = `${pct}%`;
+      document.getElementById("queue-summary").textContent =
+        `${active.status.toUpperCase()} · ${queued.length} queued`;
+    } else {
+      activeBox.hidden = true;
+      document.getElementById("queue-summary").textContent =
+        queued.length > 0
+          ? `${queued.length} book(s) queued`
+          : "Idle — select books below and click Queue Selected.";
+    }
+
+    btnPause.disabled = !active || data.paused;
+    btnPause.hidden = Boolean(data.paused);
+    btnResume.disabled = !data.paused;
+    btnResume.hidden = !data.paused;
+    btnCancel.disabled = !active;
+    btnClear.disabled = queued.length === 0;
+
+    const list = document.getElementById("queue-list");
+    list.innerHTML = "";
+    queued.slice(0, 6).forEach((j) => {
+      const row = el("div", "queue-item");
+      row.appendChild(el("span", "", `Queued: ${j.title} (${j.profile})`));
+      row.appendChild(el("span", "badge badge-info", "queued"));
+      list.appendChild(row);
+    });
+    history.slice(0, 4).forEach((j) => {
+      const row = el("div", "queue-item");
+      const msg =
+        j.status === "completed" && j.result
+          ? `${j.result.status} · ${j.result.total_chunks} chunks in ${j.elapsed_seconds}s`
+          : j.error || j.status;
+      row.appendChild(el("span", "", `${j.title}: ${msg}`));
+      const badgeCls = j.status === "completed" ? "badge badge-embedded" : "badge badge-modified";
+      row.appendChild(el("span", badgeCls, j.status));
+      list.appendChild(row);
+    });
+  }
+
+  async function pollJobs() {
+    try {
+      const data = await apiFetch("/v1/jobs");
+      renderQueueState(data);
+      const running = Boolean(data.active) || (data.queued && data.queued.length > 0);
+      if (!running && state.pollTimer) {
+        clearInterval(state.pollTimer);
+        state.pollTimer = null;
+        await Promise.all([refreshCatalog(), refreshHealth()]);
+      }
+    } catch {
+      // Ignore transient poll errors
+    }
+  }
+
+  function ensurePolling() {
+    if (!state.pollTimer) {
+      state.pollTimer = setInterval(pollJobs, 1500);
+    }
+  }
+
+  async function runSearch(evt) {
+    evt.preventDefault();
+    const query = document.getElementById("search-input").value.trim();
+    if (!query) return;
+    const modality = document.getElementById("search-modality").value || null;
+    const title = document.getElementById("search-title").value.trim() || null;
+    const ftsOnly = document.getElementById("search-fts").checked;
+
+    const meta = document.getElementById("search-meta");
+    const box = document.getElementById("search-results");
+    meta.textContent = "Searching…";
+    box.innerHTML = "";
+    try {
+      const res = await apiFetch("/v1/search", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          query,
+          top_k: 8,
+          modality,
+          title,
+          fts_only: ftsOnly,
+        }),
+      });
+      meta.textContent = `${res.count} hit(s) via ${res.mode}`;
+      if (!res.hits.length) {
+        box.appendChild(el("p", "muted", "No matching chunks found."));
+        return;
+      }
+      res.hits.forEach((hit) => {
+        const card = el("article", "hit-card");
+        const body = el("div", "hit-body");
+        const head = el("div", "hit-head");
+        head.appendChild(el("strong", "", hit.title));
+        if (hit.page_number !== null) {
+          head.appendChild(el("span", "badge badge-info", `p.${hit.page_number}`));
+        }
+        head.appendChild(el("span", "badge badge-unembedded", hit.modality));
+        if (hit.cosine_similarity !== null) {
+          head.appendChild(
+            el("span", "badge badge-embedded", `cos ${hit.cosine_similarity.toFixed(3)}`)
+          );
+        }
+        body.appendChild(head);
+        body.appendChild(el("div", "hit-snippet", hit.text_content.slice(0, 520)));
+
+        const actions = el("div", "row-actions");
+        const expBtn = el("button", "btn btn-ghost btn-sm", "Export Reading Hub");
+        expBtn.type = "button";
+        expBtn.addEventListener("click", () => exportObsidianHub(hit.xref_id));
+        actions.appendChild(expBtn);
+        body.appendChild(actions);
+
+        card.appendChild(body);
+        if (hit.modality === "page_image") {
+          const imgUrl = `/v1/assets/page-image/${encodeURIComponent(hit.chunk_id)}?token=${encodeURIComponent(uiToken)}`;
+          const img = document.createElement("img");
+          img.src = imgUrl;
+          img.alt = `${hit.title} page ${hit.page_number || ""}`;
+          img.className = "hit-thumb";
+          img.addEventListener("click", () => openModal(imgUrl, `${hit.title} — Page ${hit.page_number || ""}`));
+          card.appendChild(img);
+        }
+        box.appendChild(card);
+      });
+    } catch (err) {
+      meta.textContent = "";
+      showToast(`Search failed: ${err.message}`);
+    }
+  }
+
+  function openModal(url, title) {
+    document.getElementById("modal-title").textContent = title;
+    document.getElementById("modal-img").src = url;
+    document.getElementById("image-modal").hidden = false;
+  }
+
+  function closeModal() {
+    document.getElementById("image-modal").hidden = true;
+    document.getElementById("modal-img").removeAttribute("src");
+  }
+
+  function wireEvents() {
+    let filterTimer = null;
+    const resetAndLoad = () => {
+      state.offset = 0;
+      refreshCatalog();
+    };
+    document.getElementById("filter-q").addEventListener("input", () => {
+      clearTimeout(filterTimer);
+      filterTimer = setTimeout(resetAndLoad, 200);
+    });
+    ["filter-domain", "filter-format", "filter-status"].forEach((id) => {
+      document.getElementById(id).addEventListener("change", resetAndLoad);
+    });
+
+    document.getElementById("btn-prev").addEventListener("click", () => {
+      state.offset = Math.max(0, state.offset - state.limit);
+      refreshCatalog();
+    });
+    document.getElementById("btn-next").addEventListener("click", () => {
+      state.offset += state.limit;
+      refreshCatalog();
+    });
+
+    const toggleVisible = (checked) => {
+      state.books.forEach((b) => {
+        if (checked) state.selected.add(b.file_path);
+        else state.selected.delete(b.file_path);
+      });
+      renderCatalogRows();
+    };
+    document.getElementById("chk-all").addEventListener("change", (e) => {
+      toggleVisible(e.target.checked);
+    });
+    document.getElementById("btn-select-page").addEventListener("click", () => {
+      document.getElementById("chk-all").checked = true;
+      toggleVisible(true);
+    });
+    document.getElementById("btn-clear-sel").addEventListener("click", () => {
+      state.selected.clear();
+      document.getElementById("chk-all").checked = false;
+      renderCatalogRows();
+    });
+    document.getElementById("btn-queue-selected").addEventListener("click", () => {
+      enqueuePaths(Array.from(state.selected), false);
+    });
+
+    document.getElementById("btn-pause").addEventListener("click", async () => {
+      renderQueueState(await apiFetch("/v1/jobs/pause", { method: "POST" }));
+    });
+    document.getElementById("btn-resume").addEventListener("click", async () => {
+      renderQueueState(await apiFetch("/v1/jobs/resume", { method: "POST" }));
+    });
+    document.getElementById("btn-cancel").addEventListener("click", async () => {
+      renderQueueState(await apiFetch("/v1/jobs/cancel", { method: "POST" }));
+    });
+    document.getElementById("btn-clear-queue").addEventListener("click", async () => {
+      renderQueueState(await apiFetch("/v1/jobs/clear", { method: "POST" }));
+    });
+
+    document.getElementById("power-plan-select").addEventListener("change", async (e) => {
+      const preset = e.target.value;
+      if (!preset) return;
+      try {
+        const res = await apiFetch("/v1/system/power-plan", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ preset }),
+        });
+        showToast(`Active Windows Power Plan: ${res.active_name}`);
+        if (preset === "cool" || preset === "balanced") {
+          document.getElementById("ingest-profile").value = preset;
+        }
+      } catch (err) {
+        showToast(`Power switch failed: ${err.message}`);
+      }
+    });
+
+    document.getElementById("search-form").addEventListener("submit", runSearch);
+    document.getElementById("modal-close").addEventListener("click", closeModal);
+    document.querySelector(".modal-backdrop").addEventListener("click", closeModal);
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") closeModal();
+    });
+  }
+
+  async function boot() {
+    initTheme();
+    initTabs();
+    wireEvents();
+    await Promise.all([refreshHealth(), refreshCatalog(), pollJobs()]);
+  }
+
+  boot();
+})();

@@ -60,16 +60,41 @@ flowchart LR
 * **Decision Maker:** `[DECIDED BY: HUMAN (November 2)]`
 * **Original User Intention:** Eliminate manual token copy-pasting between Pentagram apps without weakening localhost security.
 
+### [DECISION: In-Memory-Vector-Cache-Over-Vector-DB-Migration] | Aliases: Bravo 1, float32 matrix cache, sqlite vs lancedb, vector storage
+> **1-Line Summary:** Keep `float32` vector BLOBs inside single-file SQLite WAL and accelerate cosine queries with an in-memory normalized matrix cache invalidated automatically on write or delete.
+* **Decision Maker:** `[DECIDED BY: HUMAN (Bravo 1)]`
+* **Original User Intention:** Avoid adding a second vector database daemon or migration complexity while keeping query latency instant across thousands of book and note chunks.
+* **Code Anchors (Grep Targets):**
+  * `src/rag_manager/db.py :: _get_or_load_vector_matrix`
+  * `src/rag_manager/db.py :: invalidate_vector_cache`
+
+### [DECISION: Zero-Build-FastAPI-Web-UI-For-Future-Electron] | Aliases: Charlie 1, vanilla html css js, electron ready, web gui
+> **1-Line Summary:** Serve a zero-build Vanilla HTML/CSS/JS control center directly from FastAPI (`127.0.0.1:27130/`) rather than spawning a heavy Node/React bundler, keeping future Electron wrapping trivial.
+* **Decision Maker:** `[DECIDED BY: HUMAN (Charlie 1)]`
+* **Original User Intention:** Maintain an AI-friendly single Python codebase with instant browser launch now and effortless Electron framing later.
+* **Code Anchors (Grep Targets):**
+  * `src/rag_manager/webui/static/index.html :: power-plan-select`
+  * `src/rag_manager/webui/static/app.js :: apiFetch`
+
+### [DECISION: Reuse-SQLite-Joined-With-Alexandria-Catalog] | Aliases: Delta 1, catalog_index.json, book status tracker
+> **1-Line Summary:** Derive embedded, not-embedded, and modified book status dynamically by joining `E:\Books\catalogs\catalog_index.json` against the existing SQLite `artifacts` table instead of maintaining a second tracking database.
+* **Decision Maker:** `[DECIDED BY: HUMAN (Delta 1)]`
+* **Original User Intention:** Guarantee zero state drift between `RAG Manager`'s real index and the browser UI book list.
+* **Code Anchors (Grep Targets):**
+  * `src/rag_manager/catalog.py :: BookCatalogService`
+  * `src/rag_manager/db.py :: get_indexed_books_by_path`
+
 ---
 
 ## 2. Do-Not-Touch Engineering Landmines (Traps)
 
-### [TRAP: Loopback-Binding-And-Origin-Guard] | Aliases: 0.0.0.0, CORS, DNS rebinding, origin header
-> **1-Line Summary:** Never bind `RAG Manager` to `0.0.0.0` or allow browser `Origin` headers — any web page you visit could otherwise read your private vault and books index.
-* **Strict Rule:** **NEVER** bind Uvicorn outside `127.0.0.1`, skip `Host` header validation, or omit `Origin` header rejection (`403`) + Bearer verification.
-* **Why This Trap Exists (Plain English):** Localhost services without `Origin` + `Host` + Bearer checks are vulnerable to cross-site requests and DNS rebinding from malicious browser tabs.
+### [TRAP: Loopback-Binding-And-Origin-Guard] | Aliases: 0.0.0.0, CORS, DNS rebinding, origin header, ui_token
+> **1-Line Summary:** Never bind `RAG Manager` to `0.0.0.0`, allow external browser `Origin` headers, accept any `Origin` on `/mcp` or `/v1/ingest/event`, or accept ephemeral Web UI tokens on `/mcp`.
+* **Strict Rule:** **NEVER** bind Uvicorn outside `127.0.0.1`, skip `Host` header validation, accept external `Origin` headers (`403`), accept any `Origin` on `/mcp` or `/v1/ingest/event`, or permit ephemeral `ui_token` on `/mcp` (persistent Bearer token only).
+* **Why This Trap Exists (Plain English):** Localhost services without strict same-origin + `Host` + scope-isolated Bearer checks are vulnerable to cross-site requests and DNS rebinding from malicious browser tabs.
 * **Protected Code Anchors:**
   * `src/rag_manager/server.py :: is_allowed_host`
+  * `src/rag_manager/server.py :: is_allowed_origin`
   * `src/rag_manager/server.py :: verify_loopback_request`
   * `src/rag_manager/server.py :: run_server`
 

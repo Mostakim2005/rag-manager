@@ -80,7 +80,7 @@ class OllamaMultimodalClient:
     def health(self) -> OllamaHealth:
         """Check whether Ollama is listening and whether embedding models are available."""
         try:
-            resp = self._client.get("/api/tags", timeout=5.0)
+            resp = self._client.get("/api/tags", timeout=httpx.Timeout(2.0, connect=0.3))
             resp.raise_for_status()
             payload = resp.json()
             models = [

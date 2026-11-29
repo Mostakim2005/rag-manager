@@ -7,11 +7,11 @@
 
 ## 2. Features & Planned Roadmap (`ECOSYSTEM_INTEGRATION_CONTRACT.md` v2.0.0)
 
-### [FEATURE: Multimodal-SQLite-Hybrid-Search] | Aliases: fts5, vector search, rrf, embeddinggemma-2, 440m, text and image
-> **1-Line Summary:** Indexes book text chunks and rendered PDF page images using SQLite WAL FTS5 + Ollama `embeddinggemma-2:440m` multimodal embeddings ranked via Reciprocal Rank Fusion (RRF).
-* **User Intention:** Search across textbook text and rendered diagram/circuit pages in one query without copying source files out of `E:\Books`.
-* **Links:** `[FLOW: Multimodal-Ingest-And-Xref-Sync]`, `[TRAP: SQLite-WAL-Single-Writer-Only]`, `[TRAP: Ollama-Memory-And-Model-Thrashing]`
-* **Verified By:** `tests/test_books_rag.py :: test_ingest_epub_incremental_and_hybrid_search`, `tests/test_books_rag.py :: test_ingest_pdf_renders_page_image`
+### [FEATURE: Multimodal-SQLite-Hybrid-Search] | Aliases: fts5, vector search, rrf, embeddinggemma-2, 440m, text and image, vector cache
+> **1-Line Summary:** Indexes book text chunks and rendered PDF page images using SQLite WAL FTS5 + Ollama `embeddinggemma-2:440m` multimodal embeddings cached as an in-memory `float32` matrix and ranked via Reciprocal Rank Fusion (RRF).
+* **User Intention:** Search across textbook text and rendered diagram/circuit pages in `<50 ms` without duplicating source files out of `E:\Books` or migrating away from single-file SQLite WAL.
+* **Links:** `[FLOW: Multimodal-Ingest-And-Xref-Sync]`, `[DECISION: In-Memory-Vector-Cache-Over-Vector-DB-Migration]`, `[TRAP: SQLite-WAL-Single-Writer-Only]`, `[TRAP: Ollama-Memory-And-Model-Thrashing]`
+* **Verified By:** `tests/test_books_rag.py :: test_ingest_epub_incremental_and_hybrid_search`, `tests/test_books_rag.py :: test_ingest_pdf_renders_page_image`, `tests/test_webui_catalog_jobs.py :: test_vector_cache_populates_and_invalidates_on_write`
 
 ### [FEATURE: Agent-Ready-JSON-CLI] | Aliases: rag-manager cli, json output, cli-hub, typer, exit codes
 > **1-Line Summary:** Exposes `serve`, `health`, `profiles`, `ingest-book` (`--profile cool|balanced`), `search`, `stats`, `resolve-xref`, and `export-note` via `rag-manager <cmd> --json` on `stdout` with diagnostics on `stderr` and deterministic exit codes (`0`/`1`/`2`/`3`).
@@ -26,10 +26,16 @@
 * **Verified By:** `tests/test_books_rag.py :: test_parse_filename_and_chunking`, `tests/test_books_rag.py :: test_ingest_pdf_renders_page_image`
 
 ### [FEATURE: Loopback-REST-And-MCP-Server] | Aliases: port 27130, mcp server, bearer auth, ecosystem-secrets, fastAPI
-> **1-Line Summary:** Serves authenticated loopback HTTP REST (`/health`, `/v1/stats`, `/v1/search`, `/v1/ingest/book`, `/v1/ingest/event`, `/v1/xref/{xref_id}`) and Streamable `/mcp` on `127.0.0.1:27130` with Host checks and browser Origin rejection.
-* **User Intention:** Let DeepTutor, Obsidian (`Obsidian Agent Manager`), GaussBoard, Mermaid Manager, and coding agents query and trigger re-indexing safely over one standard local API.
+> **1-Line Summary:** Serves authenticated loopback HTTP REST (`/health`, `/v1/stats`, `/v1/catalog`, `/v1/jobs/*`, `/v1/search`, `/v1/ingest/book`, `/v1/ingest/event`, `/v1/xref/{xref_id}`, `/v1/system/power-plan`) and Streamable `/mcp` on `127.0.0.1:27130` with Host checks and Origin enforcement.
+* **User Intention:** Let DeepTutor, Obsidian (`Obsidian Agent Manager`), GaussBoard, Mermaid Manager, coding agents, and the local Web UI query and trigger re-indexing safely over one standard local API.
 * **Links:** `[SUBSYSTEM: Zero-Context-Discovery-And-Bearer-Auth]`, `[TRAP: Loopback-Binding-And-Origin-Guard]`, `[TRAP: SQLite-WAL-Single-Writer-Only]`
 * **Verified By:** `tests/test_server_mcp.py :: test_server_auth_origin_host_and_rest_flow`, `tests/test_server_mcp.py :: test_mcp_streamable_http_tools_list_and_call`
+
+### [FEATURE: Loopback-Web-UI-And-Job-Queue] | Aliases: web gui, web ui, book catalog, job queue, power plan, diagram preview, electron-ready
+> **1-Line Summary:** Zero-build FastAPI Vanilla HTML/CSS/JS control center at `http://127.0.0.1:27130/` featuring Alexandria book status filters (`embedded`/`not_embedded`/`modified`), Pause/Resume/Cancel sequential embed queue (`cool`/`balanced`), hybrid search with PNG diagram lightbox, Windows power plan switcher, and one-click Obsidian Reading Hub export.
+* **User Intention:** Pick textbooks visually, throttle thermals dynamically without shell commands, preview circuit/textbook diagram hits, and keep future Electron packaging clean with zero separate frontend build toolchain.
+* **Links:** `[SUBSYSTEM: Loopback-Web-UI-And-Queue]`, `[DECISION: Zero-Build-FastAPI-Web-UI-For-Future-Electron]`, `[DECISION: Reuse-SQLite-Joined-With-Alexandria-Catalog]`, `[TRAP: Loopback-Binding-And-Origin-Guard]`
+* **Verified By:** `tests/test_webui_catalog_jobs.py :: test_catalog_join_tracks_embedded_unembedded_and_modified`, `tests/test_webui_catalog_jobs.py :: test_job_manager_enqueues_and_completes_sequentially`, `tests/test_webui_catalog_jobs.py :: test_webui_routes_ui_token_and_page_image_assets`
 
 ### [WISHLIST: Pentagram-Cross-Reference-And-Live-Propagation] | Aliases: xref_id, canonical owner, deep links, sync propagation, pentagram
 > **1-Line Summary:** Tracks canonical ownership (`source_app`), shared `xref_id` edges, and deep links (`obsidian://`, `gaussboard://`, `mermaid-manager://`, `deeptutor://`, `anki://`) so updates in one app refresh indexes and notify dependents without silent file clobbering.

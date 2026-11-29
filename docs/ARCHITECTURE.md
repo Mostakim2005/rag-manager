@@ -59,22 +59,64 @@ flowchart TB
 | Runtime & Packaging | Python 3.12+ (`uv`) | Single AI-maintainable language for multimodal PDF/image handling, Groq Whisper SDK, MCP SDK, and `cli-hub` parity (no Go↔Python IPC split). |
 | HTTP & MCP Server | FastAPI + Uvicorn + `mcp` | Serves REST + Streamable HTTP `/mcp` cleanly on `127.0.0.1:27130` with Pydantic validation and Host/Origin checks. |
 | CLI Surface | Typer (`--json`) | Matches `cli-anything-obsidian` and `cli-anything-drawio` CLI conventions (`stdout` JSON, `stderr` logs, exit codes `0`/`1`/`2`/`3`). |
-| Storage & Search | SQLite WAL + FTS5 + NumPy cosine | Single-writer zero-server database combining exact keyword (`FTS5`) and semantic vectors via Reciprocal Rank Fusion (`RRF`). |
+| Storage & Search | SQLite WAL + FTS5 + RAM matrix cache | Single-writer zero-server database combining exact keyword (`FTS5`) and in-memory normalized `float32` cosine scoring via Reciprocal Rank Fusion (`RRF`), invalidated on write/delete. |
+| Web UI Control Center | FastAPI + Vanilla HTML/CSS/JS | Zero-build loopback UI (`/`) reusing `%LOCALAPPDATA%\SharedLibraries\m3-tokens` design tokens and ephemeral `ui_token` auth, wrap-ready for a future Electron shell. |
 | Multimodal Embeddings | Ollama `embeddinggemma-2:440m` (`:11434`) | Embeds both text chunks and rendered PDF/diagram/whiteboard images in one shared vector space (`embeddinggemma-2:270m` optional text fallback). |
 | Audio Transcription | Groq Whisper v3 + `ffmpeg.exe` | Chunks long audio/video with `%USERPROFILE%\.local\bin\ffmpeg.exe` and transcribes fast via Groq LPU (`whisper-large-v3`). |
 
 ## 3. Core Subsystems & Visual Feature Flows
 
-### [SUBSYSTEM: Zero-Context-Discovery-And-Bearer-Auth] | Aliases: ecosystem-registry, ecosystem-secrets, auth, loopback guard
-> **1-Line Summary:** Resolves sibling apps, ports, and toolchains from `ecosystem-registry.json` and validates `Authorization: Bearer` tokens from `ecosystem-secrets.json` while blocking browser CSRF/DNS-rebinding.
-* **Plain-English Walkthrough:** On startup, `config.py` reads `LOCAL_ECOSYSTEM_REGISTRY` (default `%USERPROFILE%\.local\share\ecosystem-registry.json`) and `LOCAL_ECOSYSTEM_SECRETS` (`%USERPROFILE%\.local\share\ecosystem-secrets.json`), caching service URLs and tokens in memory. Every HTTP/MCP request is checked for loopback-only `Host`, rejected if a browser `Origin` header is present, and verified in constant time against the `ragManager` Bearer token (or `X-Local-Token` fallback).
+### [SUBSYSTEM: Zero-Context-Discovery-And-Bearer-Auth] | Aliases: ecosystem-registry, ecosystem-secrets, auth, loopback guard, ui_token
+> **1-Line Summary:** Resolves sibling apps, ports, and toolchains from `ecosystem-registry.json`, injects ephemeral per-run `ui_token` for same-origin Web UI calls, and validates `Authorization: Bearer` tokens from `ecosystem-secrets.json` while blocking cross-origin browser requests and DNS rebinding.
+* **Plain-English Walkthrough:** On startup, `config.py` reads `LOCAL_ECOSYSTEM_REGISTRY` (default `%USERPROFILE%\.local\share\ecosystem-registry.json`) and `LOCAL_ECOSYSTEM_SECRETS` (`%USERPROFILE%\.local\share\ecosystem-secrets.json`), caching service URLs and persistent tokens in memory while minting a volatile `ui_token` for the browser dashboard (`/`). Every HTTP/MCP request is checked for loopback-only `Host`, rejected if an external `Origin` header appears (or any `Origin` at all on `/mcp` and `/v1/ingest/event`), and verified in constant time against the persistent Bearer token or Web UI token (`/mcp` accepts persistent tokens only). Static assets and rendered page PNGs are path-confined with `_resolve_confined`.
 * **Code Anchors:**
   * `src/rag_manager/config.py :: load_ecosystem_registry`
   * `src/rag_manager/config.py :: load_ecosystem_secrets`
   * `src/rag_manager/config.py :: RagConfig`
   * `src/rag_manager/server.py :: is_allowed_host`
+  * `src/rag_manager/server.py :: is_allowed_origin`
+  * `src/rag_manager/server.py :: _extract_token`
+  * `src/rag_manager/server.py :: _resolve_confined`
   * `src/rag_manager/server.py :: verify_loopback_request`
   * `src/rag_manager/server.py :: create_app`
+
+### [SUBSYSTEM: Loopback-Web-UI-And-Queue] | Aliases: web ui, catalog join, embed queue, pause resume cancel, power plan, diagram lightbox
+> **1-Line Summary:** Joins `E:\Books\catalogs\catalog_index.json` against SQLite indexed artifacts for live filtering, drives sequential Pause/Resume/Cancel ingestion jobs, serves confined PNG diagram previews, and toggles Windows CPU power schemes from one loopback FastAPI page.
+* **Plain-English Walkthrough:** Opening `http://127.0.0.1:27130/` serves the zero-build Vanilla UI with `rag-ui-token` embedded in `<meta>`. `BookCatalogService` joins `catalog_index.json` (reloaded only when file mtime/size changes) against `IndexStore.get_indexed_books_by_path` to tag every book as `embedded`, `not_embedded`, or `modified`. Queued books execute one at a time inside `IngestJobManager` so single-writer SQLite and Ollama 6-thread thermals remain predictable, polling progress/ETA and respecting Pause/Resume/Cancel between chunks (`IngestCancelledError`). Search results link directly to confined PNG renders (`/v1/assets/page-image/{chunk_id}`) and one-click Obsidian Reading Hub export.
+
+```mermaid
+flowchart LR
+    %% Color Definitions (Obsidian & GitHub compatible)
+    classDef startNode fill:#1d4ed8,stroke:#1e3a8a,color:#ffffff
+    classDef processNode fill:#0f766e,stroke:#115e59,color:#ffffff
+    classDef outputNode fill:#15803d,stroke:#14532d,color:#ffffff
+    classDef infraNode fill:#7c3aed,stroke:#4c1d95,color:#ffffff
+
+    UI([Browser Web UI / Future Electron]):::startNode -->|ui_token + same-origin| API[FastAPI Routes /v1/catalog & /v1/jobs]:::processNode
+    API -->|mtime+size cached JSON join| CAT[BookCatalogService]:::processNode
+    API -->|enqueue / pause / cancel| QUEUE[IngestJobManager Single Worker]:::processNode
+    API -->|cool / balanced / atlas| PWR[powercfg /setactive]:::infraNode
+    CAT <-->|embedded paths & sizes| DB[(SQLite WAL + RAM Matrix Cache)]:::outputNode
+    QUEUE -->|chunk callbacks & Ollama 6-thread| DB
+
+    subgraph Legend["Legend (Color Guide)"]
+        L1([Blue = Web UI Surface]):::startNode
+        L2[Teal = Catalog Join & Job Worker]:::processNode
+        L3[Purple = Thermal Power Plan Control]:::infraNode
+        L4[(Green = Single-Writer SQLite + Cache)]:::outputNode
+    end
+```
+
+* **Code Anchors:**
+  * `src/rag_manager/catalog.py :: BookCatalogService`
+  * `src/rag_manager/jobs.py :: IngestJobManager`
+  * `src/rag_manager/jobs.py :: get_power_plan_status`
+  * `src/rag_manager/jobs.py :: set_power_plan`
+  * `src/rag_manager/ingest/pipeline.py :: IngestCancelledError`
+  * `src/rag_manager/db.py :: _get_or_load_vector_matrix`
+  * `src/rag_manager/db.py :: get_indexed_books_by_path`
+  * `src/rag_manager/webui/static/index.html :: power-plan-select`
+  * `src/rag_manager/webui/static/app.js :: renderQueueState`
 
 ### [FLOW: Multimodal-Ingest-And-Xref-Sync] | Aliases: ingest pipeline, embeddinggemma-2, groq whisper, xref_id, rrf
 > **1-Line Summary:** Ingests changed notes, diagrams, boards, PDFs, Anki cards, or lecture media incrementally by content hash, writes multimodal embeddings and `xref_id` edges into SQLite WAL, and exposes them instantly across the Pentagram.

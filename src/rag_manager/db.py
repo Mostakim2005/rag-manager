@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import threading
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -139,6 +140,27 @@ class IndexStore:
 
     def __init__(self, db_path: Path) -> None:
         self.db_path = db_path
+        self._cache_lock = threading.RLock()
+        self._cache_epoch = 0
+        self._cache_stamp: tuple[int, int, int, int] | None = None
+        self._vector_cache: dict[
+            int, tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...], np.ndarray]
+        ] = {}
+
+    def _file_stamp(self) -> tuple[int, int, int, int]:
+        db_st = self.db_path.stat()
+        wal = Path(f"{self.db_path}-wal")
+        if wal.exists():
+            wal_st = wal.stat()
+            return (self._cache_epoch, db_st.st_mtime_ns, wal_st.st_mtime_ns, wal_st.st_size)
+        return (self._cache_epoch, db_st.st_mtime_ns, 0, 0)
+
+    def invalidate_vector_cache(self) -> None:
+        """Clear cached float32 embedding matrices after a write or delete."""
+        with self._cache_lock:
+            self._cache_epoch += 1
+            self._cache_stamp = None
+            self._vector_cache.clear()
 
     def connect(self, read_only: bool = False) -> sqlite3.Connection:
         """Open SQLite connection enforcing WAL, busy_timeout=5000, and optional ?mode=ro."""
@@ -267,7 +289,8 @@ class IndexStore:
                     ),
                 )
             conn.commit()
-            return artifact_id
+        self.invalidate_vector_cache()
+        return artifact_id
 
     def hybrid_search_rrf(
         self,
@@ -311,32 +334,25 @@ class IndexStore:
             if query_embedding is not None and len(query_embedding) > 0:
                 q_vec = _normalize_vector(query_embedding)
                 q_dim = int(q_vec.shape[0])
-                sql_vec = """
-                    SELECT c.chunk_id, c.embedding_blob, c.embedding_dim
-                    FROM chunks c
-                    JOIN artifacts a ON a.artifact_id = c.artifact_id
-                    WHERE c.embedding_dim = ?
-                """
-                params_vec: list[Any] = [q_dim]
-                if title_filter:
-                    sql_vec += " AND LOWER(a.title) LIKE ?"
-                    params_vec.append(f"%{title_filter.lower()}%")
-                if modality:
-                    sql_vec += " AND c.modality = ?"
-                    params_vec.append(modality)
+                cached = self._get_or_load_vector_matrix(conn, q_dim)
+                if cached is not None:
+                    chunk_ids, modalities, titles_lower, matrix = cached
+                    mask = np.ones(len(chunk_ids), dtype=bool)
+                    if title_filter:
+                        needle = title_filter.lower()
+                        mask &= np.array([needle in t for t in titles_lower], dtype=bool)
+                    if modality:
+                        mask &= np.array([m == modality for m in modalities], dtype=bool)
 
-                rows = conn.execute(sql_vec, params_vec).fetchall()
-                if rows:
-                    chunk_ids = [str(r["chunk_id"]) for r in rows]
-                    matrix = np.vstack(
-                        [np.frombuffer(r["embedding_blob"], dtype=np.float32) for r in rows]
-                    )
-                    sims = matrix @ q_vec
-                    order = np.argsort(-sims)
-                    for rank_idx, mat_idx in enumerate(order[: max(top_k * 8, 40)], start=1):
-                        cid = chunk_ids[int(mat_idx)]
-                        vec_ranks[cid] = rank_idx
-                        cosine_scores[cid] = float(sims[int(mat_idx)])
+                    if bool(np.any(mask)):
+                        active_idx = np.flatnonzero(mask)
+                        sims = matrix[active_idx] @ q_vec
+                        order = np.argsort(-sims)
+                        for rank_idx, local_idx in enumerate(order[: max(top_k * 8, 40)], start=1):
+                            orig_idx = int(active_idx[int(local_idx)])
+                            cid = chunk_ids[orig_idx]
+                            vec_ranks[cid] = rank_idx
+                            cosine_scores[cid] = float(sims[int(local_idx)])
 
             candidate_ids = set(fts_ranks) | set(vec_ranks)
             if not candidate_ids:
@@ -478,7 +494,98 @@ class IndexStore:
             conn.execute("DELETE FROM chunks WHERE artifact_id = ?", (artifact_id,))
             conn.execute("DELETE FROM artifacts WHERE artifact_id = ?", (artifact_id,))
             conn.commit()
-            return True
+        self.invalidate_vector_cache()
+        return True
+
+    def _get_or_load_vector_matrix(
+        self,
+        conn: sqlite3.Connection,
+        embedding_dim: int,
+    ) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...], np.ndarray] | None:
+        """Return cached normalized float32 matrix in RAM, reloading if DB changed."""
+        with self._cache_lock:
+            stamp = self._file_stamp()
+            if self._cache_stamp != stamp:
+                self._vector_cache.clear()
+                self._cache_stamp = stamp
+            if embedding_dim in self._vector_cache:
+                return self._vector_cache[embedding_dim]
+
+            rows = conn.execute(
+                """
+                SELECT c.chunk_id, c.modality, LOWER(a.title) AS title_lower, c.embedding_blob
+                FROM chunks c
+                JOIN artifacts a ON a.artifact_id = c.artifact_id
+                WHERE c.embedding_dim = ?
+                """,
+                (embedding_dim,),
+            ).fetchall()
+            if not rows:
+                return None
+
+            chunk_ids = tuple(str(r["chunk_id"]) for r in rows)
+            modalities = tuple(str(r["modality"]) for r in rows)
+            titles_lower = tuple(str(r["title_lower"]) for r in rows)
+            matrix = np.vstack([np.frombuffer(r["embedding_blob"], dtype=np.float32) for r in rows])
+            entry = (chunk_ids, modalities, titles_lower, matrix)
+            self._vector_cache[embedding_dim] = entry
+            return entry
+
+    def db_size_bytes(self) -> int:
+        """Return combined on-disk byte footprint of sqlite3, -wal, and -shm files."""
+        total = 0
+        for suffix in ("", "-wal", "-shm"):
+            p = Path(f"{self.db_path}{suffix}")
+            if p.is_file():
+                total += p.stat().st_size
+        return total
+
+    def get_chunk_image_path(self, chunk_id: str) -> Path | None:
+        """Look up the cached PNG path for a page_image chunk_id."""
+        if not self.db_path.exists():
+            return None
+        with self.connect(read_only=True) as conn:
+            row = conn.execute(
+                "SELECT image_path FROM chunks WHERE chunk_id = ? AND modality = 'page_image'",
+                (chunk_id,),
+            ).fetchone()
+            if row is None or not row["image_path"]:
+                return None
+            return Path(str(row["image_path"]))
+
+    def get_indexed_books_by_path(self) -> dict[str, dict[str, Any]]:
+        """Return indexed artifacts keyed by lowercased file_path for catalog status join."""
+        if not self.db_path.exists():
+            return {}
+        with self.connect(read_only=True) as conn:
+            rows = conn.execute(
+                """
+                SELECT
+                    a.artifact_id, a.xref_id, a.source_app, a.title, a.author,
+                    a.file_path, a.content_hash, a.metadata_json, a.updated_at,
+                    COUNT(c.chunk_id) AS chunk_count
+                FROM artifacts a
+                LEFT JOIN chunks c ON c.artifact_id = a.artifact_id
+                GROUP BY a.artifact_id
+                """
+            ).fetchall()
+            out: dict[str, dict[str, Any]] = {}
+            for r in rows:
+                meta = json.loads(str(r["metadata_json"])) if r["metadata_json"] else {}
+                key = str(r["file_path"]).lower()
+                out[key] = {
+                    "artifact_id": str(r["artifact_id"]),
+                    "xref_id": str(r["xref_id"]),
+                    "source_app": str(r["source_app"]),
+                    "title": str(r["title"]),
+                    "author": str(r["author"]),
+                    "file_path": str(r["file_path"]),
+                    "content_hash": str(r["content_hash"]),
+                    "updated_at": str(r["updated_at"]),
+                    "chunk_count": int(r["chunk_count"]),
+                    "metadata": meta if isinstance(meta, dict) else {},
+                }
+            return out
 
     def upsert_xref_edge(
         self,

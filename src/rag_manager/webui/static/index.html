@@ -1,0 +1,217 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="rag-ui-token" content="__RAG_UI_TOKEN__" />
+  <title>RAG Manager · Alexandria & Pentagram Hub</title>
+  <link rel="icon" type="image/svg+xml" href="/static/logo.svg" />
+  <link rel="stylesheet" href="/shared-libs/m3-tokens/m3-tokens.css" />
+  <link rel="stylesheet" href="/static/app.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <img src="/static/logo.svg" alt="" class="brand-logo" />
+      <div>
+        <h1>RAG Manager</h1>
+        <p class="subtitle">Pentagram Multimodal Index · <code>127.0.0.1:27130</code></p>
+      </div>
+    </div>
+
+    <div class="header-pills">
+      <div id="ollama-pill" class="pill pill-neutral" title="Ollama embedding model status">
+        <span class="dot"></span>
+        <span id="ollama-pill-text">Ollama: checking…</span>
+      </div>
+
+      <label class="power-pill" title="Active Windows CPU power scheme">
+        <span class="power-label">Power</span>
+        <select id="power-plan-select" aria-label="Windows Power Plan">
+          <option value="">Detecting…</option>
+          <option value="cool">Cool ~55 °C (&lt;3.85 GHz)</option>
+          <option value="balanced">Balanced &lt;65 °C (&lt;3.95 GHz)</option>
+          <option value="atlas">Atlas Power Scheme (Boost)</option>
+        </select>
+      </label>
+
+      <button id="theme-toggle" class="btn btn-ghost" type="button" aria-label="Toggle Light/Dark theme">
+        Dark Mode
+      </button>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="kpi-grid" aria-label="Library and Index Overview">
+      <article class="kpi-card">
+        <span class="kpi-label">Alexandria PDF+EPUB</span>
+        <strong id="kpi-total-books" class="kpi-value">—</strong>
+      </article>
+      <article class="kpi-card">
+        <span class="kpi-label">Embedded Books</span>
+        <strong id="kpi-embedded" class="kpi-value kpi-success">—</strong>
+      </article>
+      <article class="kpi-card">
+        <span class="kpi-label">Not Embedded</span>
+        <strong id="kpi-unembedded" class="kpi-value">—</strong>
+      </article>
+      <article class="kpi-card">
+        <span class="kpi-label">C: NVMe Index Size</span>
+        <strong id="kpi-db-size" class="kpi-value">—</strong>
+        <span id="kpi-chunks-sub" class="kpi-sub">— chunks</span>
+      </article>
+    </section>
+
+    <nav class="tabs" role="tablist" aria-label="Workspace Views">
+      <button id="tab-btn-books" class="tab-btn active" role="tab" aria-selected="true" data-tab="books">
+        Books &amp; Embed Queue
+      </button>
+      <button id="tab-btn-search" class="tab-btn" role="tab" aria-selected="false" data-tab="search">
+        Hybrid Search &amp; Page Preview
+      </button>
+    </nav>
+
+    <section id="tab-books" class="tab-panel active" role="tabpanel" aria-labelledby="tab-btn-books">
+      <section id="queue-card" class="panel queue-panel">
+        <div class="panel-head">
+          <div>
+            <h2>Embedding Queue</h2>
+            <p id="queue-summary" class="muted">Idle — select books below and click Queue Selected.</p>
+          </div>
+          <div class="queue-actions">
+            <button id="btn-pause" class="btn btn-secondary" type="button" disabled>Pause</button>
+            <button id="btn-resume" class="btn btn-secondary" type="button" disabled hidden>Resume</button>
+            <button id="btn-cancel" class="btn btn-danger" type="button" disabled>Cancel Active</button>
+            <button id="btn-clear-queue" class="btn btn-ghost" type="button" disabled>Clear Queued</button>
+          </div>
+        </div>
+        <div id="active-job-box" class="active-job" hidden>
+          <div class="active-job-meta">
+            <strong id="active-job-title">—</strong>
+            <span id="active-job-badge" class="badge badge-info">running</span>
+            <span id="active-job-stats" class="muted">0 / 0 chunks</span>
+          </div>
+          <div class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+            <div id="active-job-fill" class="progress-fill" style="width: 0%"></div>
+          </div>
+        </div>
+        <div id="queue-list" class="queue-list"></div>
+      </section>
+
+      <section class="panel">
+        <div class="toolbar">
+          <div class="filters">
+            <input id="filter-q" type="search" placeholder="Search title, author, or subfolder…" aria-label="Search books" />
+            <select id="filter-domain" aria-label="Filter by domain">
+              <option value="">All Domains</option>
+            </select>
+            <select id="filter-format" aria-label="Filter by format">
+              <option value="ALL">All Formats</option>
+              <option value="EPUB">EPUB Only</option>
+              <option value="PDF">PDF Only</option>
+            </select>
+            <select id="filter-status" aria-label="Filter by embed status">
+              <option value="all">All Statuses</option>
+              <option value="not_embedded">Not Embedded</option>
+              <option value="embedded">Embedded</option>
+              <option value="modified">Modified (Needs Re-Index)</option>
+            </select>
+          </div>
+
+          <div class="batch-controls">
+            <label class="inline-field">
+              <span>Profile</span>
+              <select id="ingest-profile" aria-label="Thermal embedding profile">
+                <option value="cool" selected>Cool (~55 °C, batch 4)</option>
+                <option value="balanced">Balanced (&lt;65 °C, batch 8)</option>
+              </select>
+            </label>
+            <label class="inline-field">
+              <span>PDF Images</span>
+              <select id="ingest-images" aria-label="PDF page image mode">
+                <option value="auto" selected>Auto Diagrams</option>
+                <option value="none">Text Only</option>
+                <option value="all">All Pages</option>
+              </select>
+            </label>
+            <label class="inline-field">
+              <span>Max PNGs</span>
+              <input id="ingest-max-pages" type="number" min="0" max="200" value="8" />
+            </label>
+            <button id="btn-select-page" class="btn btn-ghost" type="button">Select Visible</button>
+            <button id="btn-clear-sel" class="btn btn-ghost" type="button">Clear</button>
+            <button id="btn-queue-selected" class="btn btn-primary" type="button" disabled>
+              Queue Selected (0)
+            </button>
+          </div>
+        </div>
+
+        <div class="table-wrap">
+          <table class="book-table">
+            <thead>
+              <tr>
+                <th class="col-check"><input id="chk-all" type="checkbox" aria-label="Toggle all visible books" /></th>
+                <th>Title &amp; Author</th>
+                <th>Domain / Path</th>
+                <th>Format</th>
+                <th>Status</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody id="catalog-tbody">
+              <tr><td colspan="6" class="empty-cell">Loading Alexandria catalog…</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="pagination">
+          <span id="catalog-count" class="muted">—</span>
+          <div class="pager-btns">
+            <button id="btn-prev" class="btn btn-ghost" type="button" disabled>Previous</button>
+            <button id="btn-next" class="btn btn-ghost" type="button" disabled>Next</button>
+          </div>
+        </div>
+      </section>
+    </section>
+
+    <section id="tab-search" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-search" hidden>
+      <section class="panel">
+        <form id="search-form" class="search-bar">
+          <input id="search-input" type="search" placeholder="Ask a concept, formula, or topic across your embedded books…" required />
+          <select id="search-modality" aria-label="Modality filter">
+            <option value="">All Modalities</option>
+            <option value="text">Text Chunks</option>
+            <option value="page_image">PDF Page Diagrams</option>
+          </select>
+          <input id="search-title" type="text" placeholder="Optional book title filter…" aria-label="Book title filter" />
+          <label class="chk-inline">
+            <input id="search-fts" type="checkbox" />
+            <span>FTS5 Only</span>
+          </label>
+          <button class="btn btn-primary" type="submit">Search</button>
+        </form>
+
+        <div id="search-meta" class="muted search-meta"></div>
+        <div id="search-results" class="results-list">
+          <p class="muted">Run a query above to search indexed text and diagram pages via SQLite FTS5 + <code>embeddinggemma-2:440m</code> RRF.</p>
+        </div>
+      </section>
+    </section>
+  </main>
+
+  <div id="image-modal" class="modal" hidden role="dialog" aria-modal="true" aria-label="Cached Page Image Preview">
+    <div class="modal-backdrop"></div>
+    <div class="modal-card">
+      <div class="modal-head">
+        <strong id="modal-title">Page Preview</strong>
+        <button id="modal-close" class="btn btn-ghost" type="button">Close</button>
+      </div>
+      <img id="modal-img" alt="Rendered PDF page preview" />
+    </div>
+  </div>
+
+  <div id="toast-region" class="toast-region" aria-live="polite"></div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

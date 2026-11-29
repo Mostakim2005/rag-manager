@@ -1,22 +1,27 @@
-"""Authenticated loopback FastAPI + Streamable /mcp server for RAG Manager (:27130)."""
+"""Authenticated loopback FastAPI + Streamable /mcp + Web UI server (:27130)."""
 
 from __future__ import annotations
 
 import hmac
+import mimetypes
+import os
+import secrets
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 
 import uvicorn
-from fastapi import FastAPI, HTTPException, Request, Response
-from fastapi.responses import JSONResponse
+from fastapi import FastAPI, HTTPException, Query, Request, Response
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import BaseModel, Field
 
+from rag_manager.catalog import BookCatalogService
 from rag_manager.config import load_ecosystem_secrets
 from rag_manager.connectors.books import RenderImageMode
 from rag_manager.embedder import OllamaUnavailableError
+from rag_manager.jobs import IngestJobManager, get_power_plan_status, set_power_plan
 from rag_manager.mcp_server import create_mcp_server
 from rag_manager.service import RagService
 from rag_manager.xref import SourceApp
@@ -24,6 +29,7 @@ from rag_manager.xref import SourceApp
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 27130
+STATIC_DIR = Path(__file__).resolve().parent / "webui" / "static"
 
 
 def is_allowed_host(host_header: str | None, expected_port: int | None = None) -> bool:
@@ -51,12 +57,52 @@ def is_allowed_host(host_header: str | None, expected_port: int | None = None) -
     return host_part in ("127.0.0.1", "localhost")
 
 
+def is_allowed_origin(
+    origin_header: str | None,
+    *,
+    expected_port: int | None,
+    strict_no_origin: bool,
+) -> bool:
+    """Reject browser Origin headers everywhere except exact same-origin Web UI routes."""
+    if not origin_header:
+        return True
+    if strict_no_origin:
+        return False
+    raw = origin_header.strip().lower().rstrip("/")
+    allowed_bases = ["http://127.0.0.1", "http://localhost", "http://[::1]"]
+    if expected_port is not None:
+        return raw in {f"{base}:{expected_port}" for base in allowed_bases}
+    return any(raw == base or raw.startswith(f"{base}:") for base in allowed_bases)
+
+
 def _extract_token(request: Request) -> str:
     auth = request.headers.get("authorization", "")
     if auth.lower().startswith("bearer "):
         return auth[7:].strip()
     local_tok = request.headers.get("x-local-token", "")
-    return local_tok.strip()
+    if local_tok.strip():
+        return local_tok.strip()
+    if request.url.path.startswith("/v1/assets/page-image/"):
+        return str(request.query_params.get("token", "")).strip()
+    return ""
+
+
+def _resolve_confined(root: Path, rel_path: str) -> Path | None:
+    try:
+        base = root.resolve()
+        target = (base / rel_path.lstrip("/\\")).resolve()
+        target.relative_to(base)
+        return target
+    except Exception:
+        return None
+
+
+def _shared_m3_dir() -> Path | None:
+    local_app_data = os.environ.get("LOCALAPPDATA")
+    if not local_app_data:
+        return None
+    cand = Path(local_app_data) / "SharedLibraries" / "m3-tokens"
+    return cand if cand.is_dir() else None
 
 
 class SearchRequest(BaseModel):
@@ -84,17 +130,33 @@ class IngestEventRequest(BaseModel):
     force: bool = False
 
 
+class EnqueueJobsRequest(BaseModel):
+    file_paths: list[str] = Field(..., min_length=1, max_length=100)
+    profile: str = "cool"
+    render_images: RenderImageMode = "auto"
+    max_image_pages: int = Field(default=8, ge=0)
+    force: bool = False
+
+
+class PowerPlanRequest(BaseModel):
+    preset: str = Field(..., min_length=1)
+
+
 def create_app(
     service: RagService | None = None,
     *,
     api_token: str | None = None,
     expected_port: int | None = DEFAULT_PORT,
 ) -> FastAPI:
-    """Build hardened loopback FastAPI app with REST routes and Streamable /mcp mount."""
+    """Build hardened loopback FastAPI app with REST routes, Web UI, and /mcp mount."""
     svc = service or RagService()
     resolved_token = (
         api_token if api_token is not None else load_ecosystem_secrets().get("ragManager", "")
     )
+    ui_token = secrets.token_urlsafe(32)
+    catalog_svc = BookCatalogService(svc.config.books_root, svc.store)
+    job_manager = IngestJobManager(svc)
+
     mcp_server = create_mcp_server(svc)
     mcp_app = mcp_server.streamable_http_app(
         streamable_http_path="/mcp",
@@ -107,6 +169,7 @@ def create_app(
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         async with mcp_server.session_manager.run():
             yield
+        job_manager.stop()
         if service is None:
             svc.close()
 
@@ -121,32 +184,43 @@ def create_app(
         request: Request,
         call_next: Callable[[Request], Awaitable[Response]],
     ) -> Response:
-        # Trap 1: Reject browser Origin headers and non-loopback Host headers unconditionally.
-        if "origin" in request.headers:
-            return JSONResponse(
-                status_code=403,
-                content={"ok": False, "error": "Browser Origin headers are rejected"},
-            )
+        path = request.url.path
         if not is_allowed_host(request.headers.get("host"), expected_port=expected_port):
             return JSONResponse(
                 status_code=403,
                 content={"ok": False, "error": "Invalid Host header (DNS-rebinding guard)"},
             )
 
-        if request.method == "GET" and request.url.path == "/health":
-            return await call_next(request)
-
-        if not resolved_token:
+        strict_no_origin = path == "/mcp" or path == "/v1/ingest/event"
+        if not is_allowed_origin(
+            request.headers.get("origin"),
+            expected_port=expected_port,
+            strict_no_origin=strict_no_origin,
+        ):
             return JSONResponse(
-                status_code=503,
-                content={
-                    "ok": False,
-                    "error": "ragManager token missing in ecosystem-secrets.json",
-                },
+                status_code=403,
+                content={"ok": False, "error": "Browser Origin headers are rejected"},
             )
 
+        is_public_ui = request.method == "GET" and (
+            path == "/"
+            or path == "/health"
+            or path.startswith("/static/")
+            or path.startswith("/shared-libs/m3-tokens/")
+        )
+        if is_public_ui:
+            return await call_next(request)
+
         presented = _extract_token(request)
-        if not presented or not hmac.compare_digest(presented, resolved_token):
+        if not presented:
+            return JSONResponse(
+                status_code=401,
+                content={"ok": False, "error": "Unauthorized: valid Bearer token required"},
+            )
+
+        matched_persistent = bool(resolved_token and hmac.compare_digest(presented, resolved_token))
+        matched_ui = hmac.compare_digest(presented, ui_token) and not path.startswith("/mcp")
+        if not (matched_persistent or matched_ui):
             return JSONResponse(
                 status_code=401,
                 content={"ok": False, "error": "Unauthorized: valid Bearer token required"},
@@ -154,17 +228,126 @@ def create_app(
 
         return await call_next(request)
 
+    @app.get("/", response_class=HTMLResponse)
+    def get_index() -> HTMLResponse:
+        index_file = STATIC_DIR / "index.html"
+        if not index_file.is_file():
+            raise HTTPException(status_code=404, detail="Web UI assets missing")
+        html = index_file.read_text(encoding="utf-8").replace("__RAG_UI_TOKEN__", ui_token)
+        return HTMLResponse(
+            content=html,
+            headers={
+                "Cache-Control": "no-store",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
+
+    @app.get("/static/{asset_path:path}")
+    def get_static_asset(asset_path: str) -> Response:
+        target = _resolve_confined(STATIC_DIR, asset_path)
+        if target is None or not target.is_file():
+            raise HTTPException(status_code=404, detail="Static asset not found")
+        media_type, _ = mimetypes.guess_type(str(target))
+        return FileResponse(
+            target,
+            media_type=media_type or "application/octet-stream",
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @app.get("/shared-libs/m3-tokens/{asset_path:path}")
+    def get_shared_m3(asset_path: str) -> Response:
+        m3_dir = _shared_m3_dir()
+        if m3_dir is None:
+            raise HTTPException(status_code=404, detail="Shared M3 tokens unavailable")
+        target = _resolve_confined(m3_dir, asset_path)
+        if target is None or not target.is_file():
+            raise HTTPException(status_code=404, detail="Asset not found")
+        media_type, _ = mimetypes.guess_type(str(target))
+        return FileResponse(target, media_type=media_type or "text/css")
+
     @app.get("/health")
     def get_health() -> dict[str, Any]:
-        return svc.health()
+        info = svc.health()
+        info["db_size_bytes"] = svc.store.db_size_bytes()
+        info["power_plan"] = get_power_plan_status()
+        return info
 
     @app.get("/v1/stats")
     def get_stats() -> dict[str, Any]:
-        return svc.stats()
+        res = svc.stats()
+        res["db_size_bytes"] = svc.store.db_size_bytes()
+        return res
 
     @app.get("/v1/profiles")
     def get_profiles() -> dict[str, Any]:
         return svc.profiles()
+
+    @app.get("/v1/catalog")
+    def get_catalog(
+        q: Annotated[str, Query()] = "",
+        domain: Annotated[str, Query()] = "",
+        format: Annotated[str, Query()] = "ALL",
+        status: Annotated[str, Query()] = "all",
+        limit: Annotated[int, Query(ge=1, le=250)] = 80,
+        offset: Annotated[int, Query(ge=0)] = 0,
+    ) -> dict[str, Any]:
+        return catalog_svc.query(
+            q=q,
+            domain=domain,
+            fmt=format,
+            status=status,
+            limit=limit,
+            offset=offset,
+        )
+
+    @app.get("/v1/jobs")
+    def get_jobs() -> dict[str, Any]:
+        return job_manager.status()
+
+    @app.post("/v1/jobs/enqueue")
+    def post_enqueue_jobs(body: EnqueueJobsRequest) -> dict[str, Any]:
+        try:
+            jobs = job_manager.enqueue(
+                [Path(p) for p in body.file_paths],
+                profile=body.profile,
+                render_images=body.render_images,
+                max_image_pages=None if body.max_image_pages <= 0 else body.max_image_pages,
+                force=body.force,
+            )
+            return {"ok": True, "enqueued": jobs, **job_manager.status()}
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/v1/jobs/pause")
+    def post_pause_jobs() -> dict[str, Any]:
+        return job_manager.pause()
+
+    @app.post("/v1/jobs/resume")
+    def post_resume_jobs() -> dict[str, Any]:
+        return job_manager.resume()
+
+    @app.post("/v1/jobs/cancel")
+    def post_cancel_job() -> dict[str, Any]:
+        return job_manager.cancel_current()
+
+    @app.post("/v1/jobs/clear")
+    def post_clear_jobs() -> dict[str, Any]:
+        return job_manager.clear_queue()
+
+    @app.get("/v1/system/power-plan")
+    def get_system_power_plan() -> dict[str, Any]:
+        return {"ok": True, **get_power_plan_status()}
+
+    @app.post("/v1/system/power-plan")
+    def post_system_power_plan(body: PowerPlanRequest) -> dict[str, Any]:
+        try:
+            return {"ok": True, **set_power_plan(body.preset)}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
 
     @app.post("/v1/search")
     def post_search(body: SearchRequest) -> dict[str, Any]:
@@ -218,6 +401,32 @@ def create_app(
     @app.get("/v1/xref/{xref_id}")
     def get_xref(xref_id: str) -> dict[str, Any]:
         return svc.resolve_xref(xref_id)
+
+    @app.post("/v1/xref/{xref_id}/export-note")
+    def post_export_note(xref_id: str, overwrite: bool = False) -> dict[str, Any]:
+        try:
+            return svc.export_obsidian_reading_note(xref_id, overwrite=overwrite)
+        except FileExistsError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.get("/v1/assets/page-image/{chunk_id}")
+    def get_page_image(chunk_id: str) -> FileResponse:
+        img_path = svc.store.get_chunk_image_path(chunk_id)
+        if img_path is None or not img_path.is_file():
+            raise HTTPException(status_code=404, detail="Cached page image not found")
+        cache_root = svc.config.cache_dir.resolve()
+        try:
+            rel = str(img_path.resolve().relative_to(cache_root))
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=403, detail="Image path outside cache directory"
+            ) from exc
+        resolved = _resolve_confined(cache_root, rel)
+        if resolved is None or not resolved.is_file():
+            raise HTTPException(status_code=403, detail="Image path outside cache directory")
+        return FileResponse(resolved, media_type="image/png")
 
     app.mount("/", mcp_app)
     return app

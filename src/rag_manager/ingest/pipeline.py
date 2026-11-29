@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -53,6 +54,22 @@ class IngestResult:
         }
 
 
+class IngestCancelledError(RuntimeError):
+    """Raised when an active ingestion job is cancelled by the user."""
+
+
+def _wait_if_paused_or_cancelled(
+    pause_event: threading.Event | None,
+    cancel_event: threading.Event | None,
+) -> None:
+    while True:
+        if cancel_event is not None and cancel_event.is_set():
+            raise IngestCancelledError("Ingestion cancelled by user")
+        if pause_event is None or not pause_event.is_set():
+            return
+        time.sleep(0.15)
+
+
 def ingest_book_file(
     path: Path,
     *,
@@ -68,6 +85,8 @@ def ingest_book_file(
     image_delay_ms: int | None = None,
     force: bool = False,
     progress_cb: Callable[[int, int, str], None] | None = None,
+    pause_event: threading.Event | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> IngestResult:
     """Ingest a PDF or EPUB book into SQLite WAL if new or changed."""
     t0 = time.perf_counter()
@@ -117,6 +136,9 @@ def ingest_book_file(
         max_image_pages=max_image_pages,
         max_pages=max_pages,
     )
+    st = resolved.stat()
+    payload.metadata["file_size"] = st.st_size
+    payload.metadata["file_mtime_ns"] = st.st_mtime_ns
 
     embeddings: list[list[float]] = []
     total = len(payload.chunks)
@@ -131,6 +153,7 @@ def ingest_book_file(
     # Embed text chunks sequentially in bounded small batches with gentle cooldown.
     step = max(resolved_batch, 1)
     for pos in range(0, len(text_indices), step):
+        _wait_if_paused_or_cancelled(pause_event, cancel_event)
         group = text_indices[pos : pos + step]
         if progress_cb is not None:
             progress_cb(min(pos + len(group), total), total, "text")
@@ -144,6 +167,7 @@ def ingest_book_file(
 
     base_done = len(text_indices)
     for offset, idx in enumerate(image_indices, start=1):
+        _wait_if_paused_or_cancelled(pause_event, cancel_event)
         chunk = payload.chunks[idx]
         if progress_cb is not None:
             progress_cb(base_done + offset, total, "page_image")
