@@ -23,4 +23,4 @@ Plus your local textbook archive (`E:\Books`) and lecture recordings transcribed
 * [`docs/DECISIONS_AND_TRAPS.md`](docs/DECISIONS_AND_TRAPS.md) — Locked architectural decisions (including Python `uv` over Go+Python split) and engineering traps
 * [`AGENTS.md`](AGENTS.md) — Project-specific verification commands and trap pointers
 
-*(Current status: Architecture & specification locked (`2026-11-23`); ready for Phase 1 implementation.)*
+*(Current status: Alpha 2 CLI vertical slice active — local book ingestion, SQLite WAL FTS5 + `embeddinggemma-2:440m` hybrid search verified; Alpha 1 `:27130` server next.)*

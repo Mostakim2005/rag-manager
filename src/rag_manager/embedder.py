@@ -1,0 +1,137 @@
+"""Bounded sequential Ollama client for multimodal text and image embeddings."""
+
+from __future__ import annotations
+
+import base64
+import threading
+from dataclasses import dataclass
+from typing import Any
+
+import httpx
+
+
+class OllamaUnavailableError(RuntimeError):
+    """Raised when Ollama is unreachable or the configured model is missing."""
+
+
+@dataclass(slots=True)
+class OllamaHealth:
+    """Status snapshot for local Ollama service and embedding models."""
+
+    reachable: bool
+    url: str
+    installed_models: list[str]
+    primary_model: str
+    primary_ready: bool
+    fallback_model: str
+    fallback_ready: bool
+    error: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize health report into a JSON-safe dictionary."""
+        return {
+            "reachable": self.reachable,
+            "url": self.url,
+            "installed_models": self.installed_models,
+            "primary_model": self.primary_model,
+            "primary_ready": self.primary_ready,
+            "fallback_model": self.fallback_model,
+            "fallback_ready": self.fallback_ready,
+            "error": self.error,
+        }
+
+
+class OllamaMultimodalClient:
+    """Sequential / bounded client for Ollama /api/embed to prevent RAM thrashing."""
+
+    def __init__(
+        self,
+        base_url: str = "http://127.0.0.1:11434",
+        model: str = "embeddinggemma-2:440m",
+        fallback_model: str = "embeddinggemma-2:270m",
+        timeout_seconds: float = 120.0,
+        client: httpx.Client | None = None,
+    ) -> None:
+        self.base_url = base_url.rstrip("/")
+        self.model = model
+        self.fallback_model = fallback_model
+        self._lock = threading.Lock()
+        self._owns_client = client is None
+        self._client = client or httpx.Client(base_url=self.base_url, timeout=timeout_seconds)
+
+    def close(self) -> None:
+        """Close the underlying HTTPX client if owned by this instance."""
+        if self._owns_client:
+            self._client.close()
+
+    def __enter__(self) -> OllamaMultimodalClient:
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        self.close()
+
+    def health(self) -> OllamaHealth:
+        """Check whether Ollama is listening and whether embedding models are available."""
+        try:
+            resp = self._client.get("/api/tags", timeout=5.0)
+            resp.raise_for_status()
+            payload = resp.json()
+            models = [
+                str(m.get("name", ""))
+                for m in payload.get("models", [])
+                if isinstance(m, dict) and m.get("name")
+            ]
+            return OllamaHealth(
+                reachable=True,
+                url=self.base_url,
+                installed_models=models,
+                primary_model=self.model,
+                primary_ready=self.model in models,
+                fallback_model=self.fallback_model,
+                fallback_ready=self.fallback_model in models,
+            )
+        except httpx.HTTPError as exc:
+            return OllamaHealth(
+                reachable=False,
+                url=self.base_url,
+                installed_models=[],
+                primary_model=self.model,
+                primary_ready=False,
+                fallback_model=self.fallback_model,
+                fallback_ready=False,
+                error=str(exc),
+            )
+
+    def _post_embed(self, payload: dict[str, Any]) -> list[float]:
+        with self._lock:
+            try:
+                resp = self._client.post("/api/embed", json=payload)
+                resp.raise_for_status()
+            except httpx.HTTPError as exc:
+                raise OllamaUnavailableError(f"Ollama embed request failed: {exc}") from exc
+
+        data = resp.json()
+        embeddings = data.get("embeddings")
+        if not isinstance(embeddings, list) or not embeddings:
+            raise OllamaUnavailableError(f"Ollama returned no embeddings for model {self.model}")
+        first = embeddings[0]
+        if not isinstance(first, list):
+            raise OllamaUnavailableError("Malformed embedding vector from Ollama")
+        return [float(x) for x in first]
+
+    def embed_text(self, text: str, *, is_query: bool = False) -> list[float]:
+        """Embed a text chunk or query string."""
+        cleaned = " ".join(text.split())
+        if not cleaned:
+            cleaned = "empty"
+        prompt = f"query: {cleaned}" if is_query else cleaned
+        return self._post_embed({"model": self.model, "input": prompt})
+
+    def embed_image(self, image_bytes: bytes, caption_text: str = "") -> list[float]:
+        """Embed a PNG/JPEG image (optionally paired with short caption text) via CLIP projector."""
+        b64 = base64.b64encode(image_bytes).decode("ascii")
+        structured_input: dict[str, str] = {"image": b64}
+        cleaned_caption = " ".join(caption_text.split())
+        if cleaned_caption:
+            structured_input["text"] = cleaned_caption
+        return self._post_embed({"model": self.model, "input": structured_input})

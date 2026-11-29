@@ -75,26 +75,26 @@ flowchart LR
 > **1-Line Summary:** Only the `RAG Manager` service may write to its SQLite database; CLI reads or external tools must either call `:27130` or open with `?mode=ro`, and WAL + `busy_timeout=5000` must always be enabled.
 * **Strict Rule:** **NEVER** write to the index `.sqlite3` file from background scripts or sibling apps directly while `RAG Manager` runs.
 * **Why This Trap Exists (Plain English):** Multiple concurrent SQLite writers on Windows trigger `SQLITE_BUSY` corruption or lock errors across watchers, CLI commands, and FastAPI workers.
-* **Planned Protected Anchors:**
-  * `src/rag_manager/db.py` -> `IndexStore.connect`
+* **Protected Code Anchors:**
+  * `src/rag_manager/db.py :: IndexStore`
 
 ### [TRAP: Canonical-Owner-No-Silent-Clobber] | Aliases: overwrite, file conflict, obsidian note, gaussboard sidecar
 > **1-Line Summary:** Never let `RAG Manager` or a sync script overwrite a canonical user-owned Markdown note, `.gaussboard` board, or `.drawio` diagram directly without targeting explicit owned markers or user confirmation.
 * **Strict Rule:** **NEVER** overwrite full user files from ingestion/sync hooks; only update `RAG Manager`'s own SQLite index or explicitly app-owned markers (`frontmatterPatch` / `<!-- xref:block -->`).
 * **Why This Trap Exists (Plain English):** Automatic two-way file rewriting between Obsidian, GaussBoard, and DeepTutor causes silent data loss if you edited the file in another window.
-* **Planned Protected Anchors:**
-  * `src/rag_manager/xref.py` -> `sync_xref_edges`
+* **Protected Code Anchors:**
+  * `src/rag_manager/xref.py :: extract_xref_metadata`
 
 ### [TRAP: UTF8-No-BOM-And-Secret-Hygiene] | Aliases: utf8 bom, groq api key, ecosystem-secrets, electron-store
 > **1-Line Summary:** Never write JSON/config/Mermaid files with a UTF-8 BOM and never log or commit `ecosystem-secrets.json` or `GROQ_API_KEY`.
 * **Strict Rule:** **NEVER** write JSON with PowerShell 5.1 `Set-Content -Encoding UTF8` (always use `UTF8Encoding($false)`), and keep `ecosystem-secrets.json` strictly outside git repositories.
 * **Why This Trap Exists (Plain English):** Downstream Electron JSON parsers (such as `Mermaid Manager` `electron-store`) and strict JSON loaders reject UTF-8 BOM bytes (`0xEF 0xBB 0xBF`).
-* **Planned Protected Anchors:**
-  * `src/rag_manager/config.py` -> `load_ecosystem_secrets`
+* **Protected Code Anchors:**
+  * `src/rag_manager/config.py :: load_ecosystem_secrets`
 
 ### [TRAP: Ollama-Memory-And-Model-Thrashing] | Aliases: embeddinggemma-2, OLLAMA_NUM_THREAD, MAX_LOADED_MODELS, OOM
 > **1-Line Summary:** Bound concurrent Ollama embedding requests and honor `OLLAMA_NUM_THREAD=4` / `MAX_LOADED_MODELS=1` so bulk indexing `E:\Books` does not freeze Windows or evict active chat models unpredictably.
 * **Strict Rule:** **NEVER** fire unbounded parallel `asyncio.gather` embedding batches at `127.0.0.1:11434`. Use a bounded semaphore and sequential/small-batch embedding queues.
 * **Why This Trap Exists (Plain English):** Rendering and embedding hundreds of textbook pages through multimodal `embeddinggemma-2:440m` without concurrency limits saturates CPU/VRAM and stalls interactive DeepTutor/Obsidian responses.
-* **Planned Protected Anchors:**
-  * `src/rag_manager/embedder.py` -> `OllamaMultimodalClient`
+* **Protected Code Anchors:**
+  * `src/rag_manager/embedder.py :: OllamaMultimodalClient`

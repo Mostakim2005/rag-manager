@@ -1,0 +1,445 @@
+"""Single-writer SQLite WAL store combining FTS5 lexical search, vectors, and RRF."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import uuid
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from rag_manager.xref import ArtifactPayload
+
+_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS artifacts (
+    artifact_id TEXT PRIMARY KEY,
+    xref_id TEXT NOT NULL,
+    source_app TEXT NOT NULL,
+    source_uri TEXT NOT NULL UNIQUE,
+    title TEXT NOT NULL,
+    author TEXT NOT NULL,
+    file_path TEXT NOT NULL,
+    content_hash TEXT NOT NULL,
+    metadata_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_artifacts_xref ON artifacts(xref_id);
+
+CREATE TABLE IF NOT EXISTS chunks (
+    chunk_id TEXT PRIMARY KEY,
+    artifact_id TEXT NOT NULL REFERENCES artifacts(artifact_id) ON DELETE CASCADE,
+    chunk_index INTEGER NOT NULL,
+    modality TEXT NOT NULL,
+    page_number INTEGER,
+    chapter TEXT,
+    text_content TEXT NOT NULL,
+    image_path TEXT,
+    embedding_model TEXT NOT NULL,
+    embedding_dim INTEGER NOT NULL,
+    embedding_blob BLOB NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_chunks_artifact ON chunks(artifact_id);
+CREATE INDEX IF NOT EXISTS idx_chunks_modality ON chunks(modality);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
+    chunk_id UNINDEXED,
+    artifact_id UNINDEXED,
+    title,
+    chapter,
+    text_content,
+    tokenize = 'unicode61'
+);
+
+CREATE TABLE IF NOT EXISTS xref_edges (
+    from_xref_id TEXT NOT NULL,
+    to_xref_id TEXT NOT NULL,
+    relation TEXT NOT NULL,
+    source_app TEXT NOT NULL,
+    PRIMARY KEY (from_xref_id, to_xref_id, relation)
+);
+"""
+
+
+def _normalize_vector(vec: list[float] | np.ndarray) -> np.ndarray:
+    arr = np.asarray(vec, dtype=np.float32)
+    norm = float(np.linalg.norm(arr))
+    if norm > 0.0:
+        arr = arr / norm
+    return arr
+
+
+def _sanitize_fts_query(query: str) -> str:
+    """Turn arbitrary natural-language input into a safe FTS5 OR query."""
+    tokens = [
+        "".join(ch for ch in part if ch.isalnum() or ch in ("_", "-"))
+        for part in query.strip().split()
+    ]
+    clean = [f'"{tok}"' for tok in tokens if len(tok) >= 2]
+    if not clean:
+        clean = [f'"{tok}"' for tok in tokens if tok]
+    return " OR ".join(clean)
+
+
+@dataclass(slots=True)
+class SearchHit:
+    """Single ranked search result returned by hybrid RRF search."""
+
+    chunk_id: str
+    artifact_id: str
+    xref_id: str
+    title: str
+    author: str
+    source_app: str
+    source_uri: str
+    file_path: str
+    modality: str
+    page_number: int | None
+    chapter: str | None
+    text_content: str
+    image_path: str | None
+    rrf_score: float
+    fts_rank: int | None
+    vector_rank: int | None
+    cosine_similarity: float | None
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize hit into JSON-safe dictionary."""
+        return {
+            "chunk_id": self.chunk_id,
+            "artifact_id": self.artifact_id,
+            "xref_id": self.xref_id,
+            "title": self.title,
+            "author": self.author,
+            "source_app": self.source_app,
+            "source_uri": self.source_uri,
+            "file_path": self.file_path,
+            "modality": self.modality,
+            "page_number": self.page_number,
+            "chapter": self.chapter,
+            "text_content": self.text_content,
+            "image_path": self.image_path,
+            "rrf_score": round(self.rrf_score, 6),
+            "fts_rank": self.fts_rank,
+            "vector_rank": self.vector_rank,
+            "cosine_similarity": (
+                round(self.cosine_similarity, 6) if self.cosine_similarity is not None else None
+            ),
+        }
+
+
+class IndexStore:
+    """Single-writer SQLite WAL index for multimodal RAG chunks and xref links."""
+
+    def __init__(self, db_path: Path) -> None:
+        self.db_path = db_path
+
+    def connect(self, read_only: bool = False) -> sqlite3.Connection:
+        """Open SQLite connection enforcing WAL, busy_timeout=5000, and optional ?mode=ro."""
+        if read_only:
+            uri = f"{self.db_path.resolve().as_uri()}?mode=ro"
+            conn = sqlite3.connect(uri, uri=True, timeout=5.0)
+            conn.execute("PRAGMA busy_timeout=5000;")
+        else:
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+            conn = sqlite3.connect(self.db_path, timeout=5.0)
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("PRAGMA busy_timeout=5000;")
+            conn.execute("PRAGMA synchronous=NORMAL;")
+        conn.execute("PRAGMA foreign_keys=ON;")
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    def init_schema(self) -> None:
+        """Create tables and FTS5 index if not already present."""
+        with self.connect(read_only=False) as conn:
+            conn.executescript(_SCHEMA_SQL)
+
+    def get_artifact_hash(self, source_uri: str) -> str | None:
+        """Return stored SHA-256 hash for source_uri, or None if not indexed."""
+        if not self.db_path.exists():
+            return None
+        with self.connect(read_only=True) as conn:
+            row = conn.execute(
+                "SELECT content_hash FROM artifacts WHERE source_uri = ?",
+                (source_uri,),
+            ).fetchone()
+            return str(row["content_hash"]) if row is not None else None
+
+    def upsert_artifact(
+        self,
+        artifact: ArtifactPayload,
+        embeddings: list[list[float]],
+        embedding_model: str,
+    ) -> str:
+        """Atomically replace artifact chunks + FTS rows + vectors in one WAL transaction."""
+        if len(artifact.chunks) != len(embeddings):
+            raise ValueError("chunks and embeddings lengths must match")
+
+        now = datetime.now(UTC).isoformat()
+        with self.connect(read_only=False) as conn:
+            conn.executescript(_SCHEMA_SQL)
+            existing = conn.execute(
+                "SELECT artifact_id FROM artifacts WHERE source_uri = ?",
+                (artifact.source_uri,),
+            ).fetchone()
+            artifact_id = (
+                str(existing["artifact_id"]) if existing else f"art_{uuid.uuid4().hex[:12]}"
+            )
+
+            conn.execute("DELETE FROM chunks_fts WHERE artifact_id = ?", (artifact_id,))
+            conn.execute("DELETE FROM chunks WHERE artifact_id = ?", (artifact_id,))
+            conn.execute(
+                """
+                INSERT INTO artifacts (
+                    artifact_id, xref_id, source_app, source_uri, title, author,
+                    file_path, content_hash, metadata_json, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(source_uri) DO UPDATE SET
+                    xref_id = excluded.xref_id,
+                    source_app = excluded.source_app,
+                    title = excluded.title,
+                    author = excluded.author,
+                    file_path = excluded.file_path,
+                    content_hash = excluded.content_hash,
+                    metadata_json = excluded.metadata_json,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    artifact_id,
+                    artifact.xref_id,
+                    artifact.source_app,
+                    artifact.source_uri,
+                    artifact.title,
+                    artifact.author,
+                    str(artifact.file_path),
+                    artifact.content_hash,
+                    json.dumps(artifact.metadata, ensure_ascii=False),
+                    now,
+                ),
+            )
+
+            for chunk, raw_vec in zip(artifact.chunks, embeddings, strict=True):
+                vec = _normalize_vector(raw_vec)
+                chunk_id = f"{artifact_id}_c{chunk.chunk_index:05d}"
+                conn.execute(
+                    """
+                    INSERT INTO chunks (
+                        chunk_id, artifact_id, chunk_index, modality, page_number,
+                        chapter, text_content, image_path, embedding_model,
+                        embedding_dim, embedding_blob, created_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        chunk_id,
+                        artifact_id,
+                        chunk.chunk_index,
+                        chunk.modality,
+                        chunk.page_number,
+                        chunk.chapter,
+                        chunk.text_content,
+                        str(chunk.image_path) if chunk.image_path else None,
+                        embedding_model,
+                        int(vec.shape[0]),
+                        vec.tobytes(),
+                        now,
+                    ),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO chunks_fts (chunk_id, artifact_id, title, chapter, text_content)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (
+                        chunk_id,
+                        artifact_id,
+                        artifact.title,
+                        chunk.chapter or "",
+                        chunk.text_content,
+                    ),
+                )
+            conn.commit()
+            return artifact_id
+
+    def hybrid_search_rrf(
+        self,
+        query_text: str,
+        query_embedding: list[float] | None,
+        *,
+        top_k: int = 5,
+        title_filter: str | None = None,
+        modality: str | None = None,
+        rrf_k: int = 60,
+    ) -> list[SearchHit]:
+        """Rank chunks using SQLite FTS5 BM25 + vector cosine similarity via RRF."""
+        if not self.db_path.exists():
+            return []
+
+        with self.connect(read_only=True) as conn:
+            fts_ranks: dict[str, int] = {}
+            fts_query = _sanitize_fts_query(query_text)
+            if fts_query:
+                sql_fts = """
+                    SELECT f.chunk_id
+                    FROM chunks_fts f
+                    JOIN chunks c ON c.chunk_id = f.chunk_id
+                    JOIN artifacts a ON a.artifact_id = c.artifact_id
+                    WHERE chunks_fts MATCH ?
+                """
+                params_fts: list[Any] = [fts_query]
+                if title_filter:
+                    sql_fts += " AND LOWER(a.title) LIKE ?"
+                    params_fts.append(f"%{title_filter.lower()}%")
+                if modality:
+                    sql_fts += " AND c.modality = ?"
+                    params_fts.append(modality)
+                sql_fts += " ORDER BY bm25(chunks_fts) LIMIT ?"
+                params_fts.append(max(top_k * 8, 40))
+                for rank_idx, row in enumerate(conn.execute(sql_fts, params_fts), start=1):
+                    fts_ranks[str(row["chunk_id"])] = rank_idx
+
+            vec_ranks: dict[str, int] = {}
+            cosine_scores: dict[str, float] = {}
+            if query_embedding is not None and len(query_embedding) > 0:
+                q_vec = _normalize_vector(query_embedding)
+                q_dim = int(q_vec.shape[0])
+                sql_vec = """
+                    SELECT c.chunk_id, c.embedding_blob, c.embedding_dim
+                    FROM chunks c
+                    JOIN artifacts a ON a.artifact_id = c.artifact_id
+                    WHERE c.embedding_dim = ?
+                """
+                params_vec: list[Any] = [q_dim]
+                if title_filter:
+                    sql_vec += " AND LOWER(a.title) LIKE ?"
+                    params_vec.append(f"%{title_filter.lower()}%")
+                if modality:
+                    sql_vec += " AND c.modality = ?"
+                    params_vec.append(modality)
+
+                rows = conn.execute(sql_vec, params_vec).fetchall()
+                if rows:
+                    chunk_ids = [str(r["chunk_id"]) for r in rows]
+                    matrix = np.vstack(
+                        [np.frombuffer(r["embedding_blob"], dtype=np.float32) for r in rows]
+                    )
+                    sims = matrix @ q_vec
+                    order = np.argsort(-sims)
+                    for rank_idx, mat_idx in enumerate(order[: max(top_k * 8, 40)], start=1):
+                        cid = chunk_ids[int(mat_idx)]
+                        vec_ranks[cid] = rank_idx
+                        cosine_scores[cid] = float(sims[int(mat_idx)])
+
+            candidate_ids = set(fts_ranks) | set(vec_ranks)
+            if not candidate_ids:
+                return []
+
+            scored: list[tuple[float, str]] = []
+            for cid in candidate_ids:
+                score = 0.0
+                if cid in fts_ranks:
+                    score += 1.0 / (rrf_k + fts_ranks[cid])
+                if cid in vec_ranks:
+                    score += 1.0 / (rrf_k + vec_ranks[cid])
+                scored.append((score, cid))
+            scored.sort(key=lambda item: item[0], reverse=True)
+            top_pairs = scored[:top_k]
+
+            placeholders = ",".join("?" for _ in top_pairs)
+            detail_rows = conn.execute(
+                f"""
+                SELECT
+                    c.chunk_id, c.artifact_id, c.modality, c.page_number, c.chapter,
+                    c.text_content, c.image_path,
+                    a.xref_id, a.title, a.author, a.source_app, a.source_uri, a.file_path
+                FROM chunks c
+                JOIN artifacts a ON a.artifact_id = c.artifact_id
+                WHERE c.chunk_id IN ({placeholders})
+                """,
+                [cid for _, cid in top_pairs],
+            ).fetchall()
+            by_id = {str(r["chunk_id"]): r for r in detail_rows}
+
+            hits: list[SearchHit] = []
+            for rrf_score, cid in top_pairs:
+                row = by_id.get(cid)
+                if row is None:
+                    continue
+                hits.append(
+                    SearchHit(
+                        chunk_id=cid,
+                        artifact_id=str(row["artifact_id"]),
+                        xref_id=str(row["xref_id"]),
+                        title=str(row["title"]),
+                        author=str(row["author"]),
+                        source_app=str(row["source_app"]),
+                        source_uri=str(row["source_uri"]),
+                        file_path=str(row["file_path"]),
+                        modality=str(row["modality"]),
+                        page_number=(
+                            int(row["page_number"]) if row["page_number"] is not None else None
+                        ),
+                        chapter=str(row["chapter"]) if row["chapter"] is not None else None,
+                        text_content=str(row["text_content"]),
+                        image_path=(
+                            str(row["image_path"]) if row["image_path"] is not None else None
+                        ),
+                        rrf_score=rrf_score,
+                        fts_rank=fts_ranks.get(cid),
+                        vector_rank=vec_ranks.get(cid),
+                        cosine_similarity=cosine_scores.get(cid),
+                    )
+                )
+            return hits
+
+    def stats(self) -> dict[str, Any]:
+        """Return summary counts of indexed artifacts and chunks."""
+        if not self.db_path.exists():
+            return {
+                "db_exists": False,
+                "db_path": str(self.db_path),
+                "artifacts": 0,
+                "chunks": 0,
+                "modalities": {},
+                "books": [],
+            }
+        with self.connect(read_only=True) as conn:
+            art_count = int(conn.execute("SELECT COUNT(*) FROM artifacts").fetchone()[0])
+            chunk_count = int(conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0])
+            mod_rows = conn.execute(
+                "SELECT modality, COUNT(*) AS cnt FROM chunks GROUP BY modality"
+            ).fetchall()
+            book_rows = conn.execute(
+                """
+                SELECT a.title, a.author, a.xref_id, a.file_path, COUNT(c.chunk_id) AS chunk_count
+                FROM artifacts a
+                LEFT JOIN chunks c ON c.artifact_id = a.artifact_id
+                GROUP BY a.artifact_id
+                ORDER BY a.updated_at DESC
+                """
+            ).fetchall()
+            return {
+                "db_exists": True,
+                "db_path": str(self.db_path),
+                "artifacts": art_count,
+                "chunks": chunk_count,
+                "modalities": {str(r["modality"]): int(r["cnt"]) for r in mod_rows},
+                "books": [
+                    {
+                        "title": str(r["title"]),
+                        "author": str(r["author"]),
+                        "xref_id": str(r["xref_id"]),
+                        "file_path": str(r["file_path"]),
+                        "chunk_count": int(r["chunk_count"]),
+                    }
+                    for r in book_rows
+                ],
+            }

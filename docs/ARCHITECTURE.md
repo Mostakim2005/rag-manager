@@ -68,9 +68,10 @@ flowchart TB
 ### [SUBSYSTEM: Zero-Context-Discovery-And-Bearer-Auth] | Aliases: ecosystem-registry, ecosystem-secrets, auth, loopback guard
 > **1-Line Summary:** Resolves sibling apps, ports, and toolchains from `ecosystem-registry.json` and validates `Authorization: Bearer` tokens from `ecosystem-secrets.json` while blocking browser CSRF/DNS-rebinding.
 * **Plain-English Walkthrough:** On startup, `config.py` reads `LOCAL_ECOSYSTEM_REGISTRY` (default `%USERPROFILE%\.local\share\ecosystem-registry.json`) and `LOCAL_ECOSYSTEM_SECRETS` (`%USERPROFILE%\.local\share\ecosystem-secrets.json`), caching service URLs and tokens in memory. Every HTTP/MCP request is checked for loopback-only `Host`, rejected if a browser `Origin` header is present, and verified in constant time against the `ragManager` Bearer token (or `X-Local-Token` fallback).
-* **Planned Code Anchors (Grep Targets):**
-  * `src/rag_manager/config.py` -> `load_ecosystem_registry`, `load_ecosystem_secrets`
-  * `src/rag_manager/server.py` -> `verify_loopback_request`
+* **Code Anchors:**
+  * `src/rag_manager/config.py :: load_ecosystem_registry`
+  * `src/rag_manager/config.py :: load_ecosystem_secrets`
+  * `src/rag_manager/config.py :: RagConfig`
 
 ### [FLOW: Multimodal-Ingest-And-Xref-Sync] | Aliases: ingest pipeline, embeddinggemma-2, groq whisper, xref_id, rrf
 > **1-Line Summary:** Ingests changed notes, diagrams, boards, PDFs, Anki cards, or lecture media incrementally by content hash, writes multimodal embeddings and `xref_id` edges into SQLite WAL, and exposes them instantly across the Pentagram.
@@ -99,10 +100,14 @@ flowchart LR
     end
 ```
 
-* **Planned Code Anchors (Grep Targets):**
-  * `src/rag_manager/ingest/pipeline.py` -> `ingest_artifact`, `compute_content_hash`
-  * `src/rag_manager/db.py` -> `IndexStore.upsert_chunks`, `IndexStore.hybrid_search_rrf`
-  * `src/rag_manager/xref.py` -> `extract_xref_metadata`, `resolve_xref_neighbors`
+* **Code Anchors:**
+  * `src/rag_manager/ingest/pipeline.py :: ingest_book_file`
+  * `src/rag_manager/connectors/books.py :: extract_book`
+  * `src/rag_manager/connectors/books.py :: compute_file_sha256`
+  * `src/rag_manager/embedder.py :: OllamaMultimodalClient`
+  * `src/rag_manager/db.py :: IndexStore`
+  * `src/rag_manager/xref.py :: make_book_xref_id`
+  * `src/rag_manager/cli.py :: app`
 
 ## 4. Recipes: How to Add New Things Safely
 * **To add a new Pentagram source connector:**
