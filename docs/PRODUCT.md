@@ -37,22 +37,25 @@
 * **Links:** `[SUBSYSTEM: Loopback-Web-UI-And-Queue]`, `[DECISION: Zero-Build-FastAPI-Web-UI-For-Future-Electron]`, `[DECISION: Reuse-SQLite-Joined-With-Alexandria-Catalog]`, `[TRAP: Loopback-Binding-And-Origin-Guard]`
 * **Verified By:** `tests/test_webui_catalog_jobs.py :: test_catalog_join_tracks_embedded_unembedded_and_modified`, `tests/test_webui_catalog_jobs.py :: test_job_manager_enqueues_and_completes_sequentially`, `tests/test_webui_catalog_jobs.py :: test_webui_routes_ui_token_and_page_image_assets`, `tests/test_webui_catalog_jobs.py :: test_book_covers_reuse_database_manager_and_lazy_pdf_cache`, `tests/test_webui_catalog_jobs.py :: test_pipeline_honors_inter_batch_delay`
 
-### [WISHLIST: Pentagram-Cross-Reference-And-Live-Propagation] | Aliases: xref_id, canonical owner, deep links, sync propagation, pentagram
-> **1-Line Summary:** Tracks canonical ownership (`source_app`), shared `xref_id` edges, and deep links (`obsidian://`, `gaussboard://`, `mermaid-manager://`, `deeptutor://`, `anki://`) so updates in one app refresh indexes and notify dependents without silent file clobbering.
+### [FEATURE: Pentagram-Cross-Reference-And-Live-Propagation] | Aliases: xref_id, canonical owner, deep links, sync propagation, pentagram, retrieve
+> **1-Line Summary:** Tracks canonical ownership (`source_app`), Contract §4.2 `xref_id` edges (`book_xref_id`, `board_id`, `diagram_path`, `anki_note_ids`, `deeptutor_session_id`), `/retrieve` alias, MCP sync tools, and deep links (`obsidian://`, `gaussboard://`, `mermaid-manager://`, `deeptutor://`, `anki://`) without silent file clobbering.
 * **User Intention:** Changing a board, diagram, note, or flashcard in one app immediately updates cross-references and search results across the entire Pentagram while never overwriting human edits without confirmation.
-* **Target Integration Point:** `src/rag_manager/xref.py :: make_book_xref_id`, `src/rag_manager/service.py :: RagService`, `src/rag_manager/server.py :: create_app` (`POST /v1/ingest/event` live now; outbound dependent notifications & filesystem watchers planned).
+* **Links:** `[FLOW: Multimodal-Ingest-And-Xref-Sync]`, `[DECISION: Canonical-Owner-Plus-Xref-Live-Reindex]`, `[TRAP: Canonical-Owner-No-Silent-Clobber]`
+* **Verified By:** `tests/test_pentagram_ecosystem.py :: test_frontmatter_edges_and_vault_sync`, `tests/test_pentagram_ecosystem.py :: test_http_retrieve_alias_and_mcp_tools`
 
-### [WISHLIST: Groq-Whisper-Audio-Transcript-Pipeline] | Aliases: groq whisper, whisper-large-v3, audio transcription, ffmpeg, srt, vtt
-> **1-Line Summary:** Automatically chunks lecture audio/video via `ffmpeg.exe`, transcribes speech via Groq Whisper v3 (`whisper-large-v3`), and indexes timestamped cues linked to GaussBoard audio strokes and `Nihon` notes.
+### [FEATURE: Groq-Whisper-Audio-Transcript-Pipeline] | Aliases: groq whisper, whisper-large-v3, audio transcription, ffmpeg, srt, vtt
+> **1-Line Summary:** Automatically chunks lecture audio/video via `ffmpeg.exe`, transcribes speech via Groq Whisper v3 (`whisper-large-v3`) through `rag-manager transcribe` and `POST /v1/ingest/media`, and indexes timestamped cues.
 * **User Intention:** Search spoken explanations inside recorded lectures and jump straight to the matching video timestamp or GaussBoard ink replay timestamp.
-* **Target Integration Point:** `src/rag_manager/transcribe.py` (planned).
+* **Links:** `[FLOW: Multimodal-Ingest-And-Xref-Sync]`, `[TRAP: UTF8-No-BOM-And-Secret-Hygiene]`
+* **Verified By:** `tests/test_pentagram_ecosystem.py :: test_groq_whisper_transcription_mocked_and_missing_key`
 
 ### [FEATURE: AnkiConnect-Connector] | Aliases: anki connector, ankiconnect, ingest-anki, anki cards
-> **1-Line Summary:** Pulls and indexes Anki Desktop notes via AnkiConnect (`127.0.0.1:8765`) through `rag-manager ingest-anki` and `POST /v1/ingest/anki`, linking `PE_Meta.xrefId` cards to their parent Obsidian notes via `xref_edges`.
-* **Links:** `[SUBSYSTEM: Multimodal-Connectors]`, `[WISHLIST: Pentagram-App-Connectors]`
-* **Verified By:** `tests/test_anki_connector.py :: test_extract_anki_note_artifact_and_html_strip`, `tests/test_anki_connector.py :: test_service_ingest_anki_indexes_and_links_xref`
+> **1-Line Summary:** Pulls and indexes Anki Desktop notes via AnkiConnect (`127.0.0.1:8765`) through `rag-manager ingest-anki` (`--dry-run`), `POST /v1/ingest/anki`, and MCP `rag_ingest_anki`, linking `PE_Meta.xrefId` cards to their parent Obsidian notes via `xref_edges`.
+* **Links:** `[FLOW: Multimodal-Ingest-And-Xref-Sync]`, `[FEATURE: Pentagram-App-Connectors]`
+* **Verified By:** `tests/test_anki_connector.py :: test_extract_anki_note_artifact_and_html_strip`, `tests/test_anki_connector.py :: test_service_ingest_anki_indexes_and_links_xref`, `tests/test_pentagram_ecosystem.py :: test_cli_ingest_event_and_anki_dry_run`
 
-### [WISHLIST: Pentagram-App-Connectors] | Aliases: obsidian connector, gaussboard connector, mermaid connector, deeptutor connector
-> **1-Line Summary:** Dedicated source adapters reading `Nihon` vault notes (live `:27125` + disk fallback), GaussBoard `.gaussboard`/sidecars, Mermaid Manager `.mmd`/`.drawio`, and DeepTutor (`:8001`).
+### [FEATURE: Pentagram-App-Connectors] | Aliases: obsidian connector, gaussboard connector, mermaid connector, deeptutor connector, canvas, drawio
+> **1-Line Summary:** Read-only Pentagram adapters parsing Obsidian Markdown & `.canvas` (plus incremental `sync-vault`), Mermaid Manager `.mmd`/`.drawio`, GaussBoard `.gaussboard`, and `.srt`/`.vtt` transcripts while preserving canonical ownership.
 * **User Intention:** Ingest each app's native format accurately while keeping every original file owned and edited only by its native app.
-* **Target Integration Point:** `src/rag_manager/connectors/notes.py :: extract_text_artifact` (Markdown/Mermaid ready), `src/rag_manager/connectors/anki.py :: extract_anki_note_artifact` (AnkiConnect ready), plus `gaussboard.py` and `deeptutor.py` (planned).
+* **Links:** `[FLOW: Multimodal-Ingest-And-Xref-Sync]`, `[FEATURE: Pentagram-Cross-Reference-And-Live-Propagation]`, `[TRAP: Canonical-Owner-No-Silent-Clobber]`
+* **Verified By:** `tests/test_pentagram_ecosystem.py :: test_pentagram_parsers_canvas_drawio_gaussboard_subtitles`, `tests/test_pentagram_ecosystem.py :: test_frontmatter_edges_and_vault_sync`, `tests/test_pentagram_ecosystem.py :: test_cli_ingest_event_and_anki_dry_run`

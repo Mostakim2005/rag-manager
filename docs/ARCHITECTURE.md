@@ -160,6 +160,13 @@ flowchart LR
   * `src/rag_manager/connectors/books.py :: extract_book`
   * `src/rag_manager/connectors/books.py :: compute_file_sha256`
   * `src/rag_manager/connectors/notes.py :: extract_text_artifact`
+  * `src/rag_manager/connectors/pentagram.py :: extract_canvas_artifact`
+  * `src/rag_manager/connectors/pentagram.py :: extract_drawio_artifact`
+  * `src/rag_manager/connectors/pentagram.py :: extract_gaussboard_artifact`
+  * `src/rag_manager/connectors/pentagram.py :: extract_subtitle_artifact`
+  * `src/rag_manager/connectors/pentagram.py :: extract_frontmatter_edges`
+  * `src/rag_manager/connectors/anki.py :: extract_anki_note_artifact`
+  * `src/rag_manager/transcribe.py :: transcribe_media_file`
   * `src/rag_manager/embedder.py :: OllamaMultimodalClient`
   * `src/rag_manager/db.py :: IndexStore`
   * `src/rag_manager/xref.py :: make_book_xref_id`

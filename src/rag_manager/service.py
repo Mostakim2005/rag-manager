@@ -15,10 +15,18 @@ from rag_manager.connectors.anki import (
 )
 from rag_manager.connectors.books import RenderImageMode
 from rag_manager.connectors.notes import extract_text_artifact
+from rag_manager.connectors.pentagram import (
+    extract_canvas_artifact,
+    extract_drawio_artifact,
+    extract_frontmatter_edges,
+    extract_gaussboard_artifact,
+    extract_subtitle_artifact,
+)
 from rag_manager.db import IndexStore
 from rag_manager.embedder import OllamaMultimodalClient, OllamaUnavailableError
 from rag_manager.ingest.pipeline import IngestResult, ingest_book_file
-from rag_manager.xref import SourceApp, slugify
+from rag_manager.transcribe import SUPPORTED_MEDIA_EXTENSIONS, transcribe_media_file
+from rag_manager.xref import ArtifactPayload, SourceApp, slugify
 
 
 class RagService:
@@ -157,6 +165,106 @@ class RagService:
                 backfill_images=backfill_images,
             )
 
+    def _extract_event_payload(
+        self,
+        resolved: Path,
+        *,
+        source_app: SourceApp,
+        xref_id: str | None = None,
+    ) -> ArtifactPayload:
+        suffix = resolved.suffix.lower()
+        vault_root = self.config.obsidian_vault_path
+        vault_name = vault_root.name if vault_root is not None else "Nihon"
+        if suffix in (".md", ".markdown", ".mmd", ".mermaid", ".txt"):
+            return extract_text_artifact(
+                resolved,
+                source_app=source_app,
+                vault_root=vault_root,
+                vault_name=vault_name,
+                xref_override=xref_id,
+            )
+        if suffix == ".canvas":
+            return extract_canvas_artifact(
+                resolved,
+                vault_root=vault_root,
+                vault_name=vault_name,
+                xref_override=xref_id,
+            )
+        if suffix == ".drawio":
+            return extract_drawio_artifact(resolved, xref_override=xref_id)
+        if suffix == ".gaussboard":
+            return extract_gaussboard_artifact(resolved, xref_override=xref_id)
+        if suffix in (".srt", ".vtt"):
+            return extract_subtitle_artifact(
+                resolved,
+                source_app=source_app,
+                xref_override=xref_id,
+            )
+        raise ValueError(f"Unsupported event artifact extension: {resolved.suffix}")
+
+    def _index_payload(
+        self,
+        payload: ArtifactPayload,
+        *,
+        force: bool = False,
+        fts_only: bool = False,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        if dry_run:
+            return {
+                "ok": True,
+                "status": "dry_run",
+                "xref_id": payload.xref_id,
+                "source_app": payload.source_app,
+                "source_uri": payload.source_uri,
+                "chunks": len(payload.chunks),
+            }
+        with self._write_lock:
+            if (
+                not force
+                and self.store.get_artifact_hash(payload.source_uri) == payload.content_hash
+            ):
+                return {
+                    "ok": True,
+                    "status": "skipped_unchanged",
+                    "xref_id": payload.xref_id,
+                    "source_uri": payload.source_uri,
+                }
+            if fts_only:
+                embeddings: list[list[float]] = [[] for _ in payload.chunks]
+                model_used = ""
+            else:
+                embeddings = [
+                    self.embedder.embed_text(chunk.text_content, is_query=False)
+                    for chunk in payload.chunks
+                ]
+                model_used = self.embedder.model
+            artifact_id = self.store.upsert_artifact(
+                payload,
+                embeddings=embeddings,
+                embedding_model=model_used,
+            )
+            linked_edges = 0
+            fm = payload.metadata.get("frontmatter", {})
+            if isinstance(fm, dict):
+                for target_xref, relation in extract_frontmatter_edges(fm):
+                    self.store.upsert_xref_edge(
+                        payload.xref_id,
+                        target_xref,
+                        relation,
+                        payload.source_app,
+                    )
+                    linked_edges += 1
+        return {
+            "ok": True,
+            "status": "indexed",
+            "artifact_id": artifact_id,
+            "xref_id": payload.xref_id,
+            "source_uri": payload.source_uri,
+            "chunks": len(payload.chunks),
+            "linked_edges": linked_edges,
+        }
+
     def ingest_event(
         self,
         *,
@@ -165,10 +273,14 @@ class RagService:
         xref_id: str | None = None,
         event_type: str = "updated",
         force: bool = False,
+        fts_only: bool = False,
+        dry_run: bool = False,
     ) -> dict[str, Any]:
         """Handle live canonical-owner change events from Pentagram apps."""
         resolved = file_path.resolve()
         if event_type == "deleted":
+            if dry_run:
+                return {"ok": True, "status": "dry_run_delete", "path": str(resolved)}
             with self._write_lock:
                 removed = self.store.delete_artifact_by_source(
                     resolved.as_uri(),
@@ -185,56 +297,122 @@ class RagService:
 
         suffix = resolved.suffix.lower()
         if suffix in (".pdf", ".epub"):
+            if dry_run:
+                return {"ok": True, "status": "dry_run", "path": str(resolved), "kind": "book"}
             res = self.ingest_book(resolved, force=force)
             return {"ok": True, "result": res.to_dict()}
 
-        if suffix in (".md", ".markdown", ".mmd", ".mermaid", ".txt"):
-            payload = extract_text_artifact(
+        if suffix in SUPPORTED_MEDIA_EXTENSIONS:
+            return self.ingest_media(
                 resolved,
                 source_app=source_app,
-                vault_root=self.config.obsidian_vault_path,
-                xref_override=xref_id,
+                xref_id=xref_id,
+                force=force,
+                fts_only=fts_only,
+                dry_run=dry_run,
             )
-            with self._write_lock:
-                if (
-                    not force
-                    and self.store.get_artifact_hash(payload.source_uri) == payload.content_hash
-                ):
-                    return {
-                        "ok": True,
-                        "status": "skipped_unchanged",
-                        "xref_id": payload.xref_id,
-                        "source_uri": payload.source_uri,
-                    }
-                embeddings = [
-                    self.embedder.embed_text(chunk.text_content, is_query=False)
-                    for chunk in payload.chunks
-                ]
-                artifact_id = self.store.upsert_artifact(
-                    payload,
-                    embeddings=embeddings,
-                    embedding_model=self.embedder.model,
+
+        payload = self._extract_event_payload(
+            resolved,
+            source_app=source_app,
+            xref_id=xref_id,
+        )
+        return self._index_payload(payload, force=force, fts_only=fts_only, dry_run=dry_run)
+
+    def sync_vault(
+        self,
+        *,
+        vault_path: Path | None = None,
+        limit: int | None = None,
+        force: bool = False,
+        fts_only: bool = False,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Incrementally index supported Pentagram files in the Obsidian vault (read-only)."""
+        root = vault_path or self.config.obsidian_vault_path
+        if root is None or not root.is_dir():
+            raise ValueError(f"Obsidian vault directory not found: {root}")
+
+        skip_dirs = {".obsidian", ".trash", ".git", "node_modules", "__pycache__"}
+        supported = {".md", ".markdown", ".canvas", ".mmd", ".mermaid", ".drawio", ".srt", ".vtt"}
+        candidates: list[Path] = []
+        for path in sorted(root.rglob("*")):
+            if any(part in skip_dirs for part in path.parts):
+                continue
+            if path.is_file() and path.suffix.lower() in supported:
+                candidates.append(path)
+                if limit is not None and limit > 0 and len(candidates) >= limit:
+                    break
+
+        indexed = 0
+        skipped = 0
+        errors = 0
+        for item in candidates:
+            src: SourceApp = (
+                "mermaid-manager"
+                if item.suffix.lower() in {".mmd", ".mermaid", ".drawio"}
+                else "obsidian"
+            )
+            try:
+                res = self.ingest_event(
+                    source_app=src,
+                    file_path=item,
+                    force=force,
+                    fts_only=fts_only,
+                    dry_run=dry_run,
                 )
-                fm = payload.metadata.get("frontmatter", {})
-                if isinstance(fm, dict):
-                    linked_book = fm.get("book_xref_id")
-                    if isinstance(linked_book, str) and linked_book.strip():
-                        self.store.upsert_xref_edge(
-                            payload.xref_id,
-                            linked_book.strip(),
-                            "references_book",
-                            source_app,
-                        )
+                if res.get("status") == "indexed":
+                    indexed += 1
+                elif res.get("status") == "skipped_unchanged":
+                    skipped += 1
+            except Exception:
+                errors += 1
+
+        return {
+            "ok": True,
+            "vault_path": str(root),
+            "scanned": len(candidates),
+            "indexed": indexed,
+            "skipped": skipped,
+            "errors": errors,
+            "dry_run": dry_run,
+        }
+
+    def ingest_media(
+        self,
+        media_path: Path,
+        *,
+        source_app: SourceApp = "gaussboard",
+        xref_id: str | None = None,
+        language: str | None = None,
+        api_key: str | None = None,
+        force: bool = False,
+        fts_only: bool = False,
+        dry_run: bool = False,
+        http_client: Any | None = None,
+    ) -> dict[str, Any]:
+        """Transcribe audio/video via Groq Whisper v3 and index timestamped chunks."""
+        resolved = media_path.resolve()
+        if not resolved.is_file():
+            raise FileNotFoundError(f"Media file not found: {resolved}")
+        if resolved.suffix.lower() not in SUPPORTED_MEDIA_EXTENSIONS:
+            raise ValueError(f"Unsupported media extension: {resolved.suffix}")
+        if dry_run:
             return {
                 "ok": True,
-                "status": "indexed",
-                "artifact_id": artifact_id,
-                "xref_id": payload.xref_id,
-                "source_uri": payload.source_uri,
-                "chunks": len(payload.chunks),
+                "status": "dry_run",
+                "file_path": str(resolved),
+                "size_bytes": resolved.stat().st_size,
             }
-
-        raise ValueError(f"Unsupported event artifact extension: {resolved.suffix}")
+        payload = transcribe_media_file(
+            resolved,
+            api_key=api_key,
+            source_app=source_app,
+            xref_override=xref_id,
+            language=language,
+            client=http_client,
+        )
+        return self._index_payload(payload, force=force, fts_only=fts_only, dry_run=False)
 
     def resolve_xref(self, xref_id: str) -> dict[str, Any]:
         """Resolve canonical artifact metadata and linked cross-references."""
@@ -352,6 +530,7 @@ class RagService:
         limit: int | None = None,
         force: bool = False,
         fts_only: bool = False,
+        dry_run: bool = False,
         anki_client: AnkiConnectClient | None = None,
     ) -> dict[str, Any]:
         """Pull Anki notes via AnkiConnect (:8765), index chunks, and link xref edges."""
@@ -359,6 +538,13 @@ class RagService:
         note_ids = client.find_notes(query)
         if limit is not None and limit > 0:
             note_ids = note_ids[:limit]
+        if dry_run:
+            return {
+                "ok": True,
+                "status": "dry_run",
+                "query": query,
+                "total_notes": len(note_ids),
+            }
 
         indexed = 0
         skipped = 0

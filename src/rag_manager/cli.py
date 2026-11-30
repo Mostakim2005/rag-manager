@@ -18,6 +18,8 @@ from rag_manager.embedder import OllamaMultimodalClient, OllamaUnavailableError
 from rag_manager.ingest.pipeline import ingest_book_file
 from rag_manager.server import DEFAULT_HOST, DEFAULT_PORT, LOOPBACK_HOSTS, run_server
 from rag_manager.service import RagService
+from rag_manager.transcribe import TranscriptionUnavailableError
+from rag_manager.xref import SourceApp
 
 EXIT_OK = 0
 EXIT_RUNTIME_ERROR = 1
@@ -308,19 +310,157 @@ def export_note(
         svc.close()
 
 
+@app.command("ingest-event")
+def ingest_event(
+    file_path: Annotated[Path, typer.Argument(help="Artifact file path to index or remove.")],
+    source_app: Annotated[
+        SourceApp,
+        typer.Option("--source-app", help="Canonical owner app slug."),
+    ] = "obsidian",
+    event_type: Annotated[
+        str,
+        typer.Option("--event-type", help="created, updated, or deleted."),
+    ] = "updated",
+    xref_id: Annotated[
+        str | None, typer.Option("--xref-id", help="Optional xref_id override.")
+    ] = None,
+    force: Annotated[bool, typer.Option("--force", help="Re-index unchanged artifact.")] = False,
+    fts_only: Annotated[bool, typer.Option("--fts-only", help="Skip Ollama embeddings.")] = False,
+    dry_run: Annotated[
+        bool, typer.Option("--dry-run", help="Preview without writing SQLite.")
+    ] = False,
+    json_output: Annotated[bool, typer.Option("--json", help="Emit single-line JSON.")] = False,
+    db_path: Annotated[Path | None, typer.Option("--db", help="Override SQLite DB path.")] = None,
+) -> None:
+    """Ingest a Pentagram artifact (.md, .canvas, .mmd, .drawio, .gaussboard, .srt/.vtt)."""
+    svc = _build_service(db_path)
+    try:
+        res = svc.ingest_event(
+            source_app=source_app,
+            file_path=file_path,
+            xref_id=xref_id,
+            event_type=event_type,
+            force=force,
+            fts_only=fts_only,
+            dry_run=dry_run,
+        )
+        _emit(res, as_json=json_output)
+    except (FileNotFoundError, ValueError) as exc:
+        _emit({"ok": False, "error": str(exc)}, as_json=json_output)
+        raise typer.Exit(code=EXIT_INVALID_INPUT) from exc
+    except (OllamaUnavailableError, TranscriptionUnavailableError) as exc:
+        _emit({"ok": False, "error": str(exc)}, as_json=json_output)
+        raise typer.Exit(code=EXIT_DEPENDENCY_OFFLINE) from exc
+    except Exception as exc:
+        _emit({"ok": False, "error": str(exc)}, as_json=json_output)
+        raise typer.Exit(code=EXIT_RUNTIME_ERROR) from exc
+    finally:
+        svc.close()
+
+
+@app.command("sync-vault")
+def sync_vault(
+    vault: Annotated[
+        Path | None, typer.Option("--vault", help="Override Obsidian vault path.")
+    ] = None,
+    limit: Annotated[int | None, typer.Option("--limit", help="Max vault files to scan.")] = None,
+    force: Annotated[bool, typer.Option("--force", help="Re-index unchanged vault files.")] = False,
+    fts_only: Annotated[bool, typer.Option("--fts-only", help="Skip Ollama embeddings.")] = False,
+    dry_run: Annotated[
+        bool, typer.Option("--dry-run", help="Preview scan without writing.")
+    ] = False,
+    json_output: Annotated[bool, typer.Option("--json", help="Emit single-line JSON.")] = False,
+    db_path: Annotated[Path | None, typer.Option("--db", help="Override SQLite DB path.")] = None,
+) -> None:
+    """Incrementally index supported files across the Obsidian Nihon vault (read-only)."""
+    svc = _build_service(db_path)
+    try:
+        res = svc.sync_vault(
+            vault_path=vault,
+            limit=limit,
+            force=force,
+            fts_only=fts_only,
+            dry_run=dry_run,
+        )
+        _emit(res, as_json=json_output)
+    except ValueError as exc:
+        _emit({"ok": False, "error": str(exc)}, as_json=json_output)
+        raise typer.Exit(code=EXIT_INVALID_INPUT) from exc
+    except OllamaUnavailableError as exc:
+        _emit({"ok": False, "error": str(exc)}, as_json=json_output)
+        raise typer.Exit(code=EXIT_DEPENDENCY_OFFLINE) from exc
+    except Exception as exc:
+        _emit({"ok": False, "error": str(exc)}, as_json=json_output)
+        raise typer.Exit(code=EXIT_RUNTIME_ERROR) from exc
+    finally:
+        svc.close()
+
+
+@app.command()
+def transcribe(
+    media_path: Annotated[Path, typer.Argument(help="Audio or video file to transcribe.")],
+    source_app: Annotated[
+        SourceApp,
+        typer.Option("--source-app", help="Canonical owner app slug."),
+    ] = "gaussboard",
+    language: Annotated[
+        str | None, typer.Option("--language", help="Optional ISO-639-1 code.")
+    ] = None,
+    force: Annotated[bool, typer.Option("--force", help="Re-index unchanged media.")] = False,
+    fts_only: Annotated[bool, typer.Option("--fts-only", help="Skip Ollama embeddings.")] = False,
+    dry_run: Annotated[
+        bool, typer.Option("--dry-run", help="Preview without calling Groq.")
+    ] = False,
+    json_output: Annotated[bool, typer.Option("--json", help="Emit single-line JSON.")] = False,
+    db_path: Annotated[Path | None, typer.Option("--db", help="Override SQLite DB path.")] = None,
+) -> None:
+    """Transcribe lecture audio/video via Groq Whisper v3 and index timestamped chunks."""
+    svc = _build_service(db_path)
+    try:
+        res = svc.ingest_media(
+            media_path,
+            source_app=source_app,
+            language=language,
+            force=force,
+            fts_only=fts_only,
+            dry_run=dry_run,
+        )
+        _emit(res, as_json=json_output)
+    except (FileNotFoundError, ValueError) as exc:
+        _emit({"ok": False, "error": str(exc)}, as_json=json_output)
+        raise typer.Exit(code=EXIT_INVALID_INPUT) from exc
+    except (OllamaUnavailableError, TranscriptionUnavailableError) as exc:
+        _emit({"ok": False, "error": str(exc)}, as_json=json_output)
+        raise typer.Exit(code=EXIT_DEPENDENCY_OFFLINE) from exc
+    except Exception as exc:
+        _emit({"ok": False, "error": str(exc)}, as_json=json_output)
+        raise typer.Exit(code=EXIT_RUNTIME_ERROR) from exc
+    finally:
+        svc.close()
+
+
 @app.command("ingest-anki")
 def ingest_anki(
     query: Annotated[str, typer.Option("--query", help="Anki browser query.")] = "deck:*",
     limit: Annotated[int | None, typer.Option("--limit", help="Max notes to index.")] = None,
     force: Annotated[bool, typer.Option("--force", help="Re-index unchanged notes.")] = False,
     fts_only: Annotated[bool, typer.Option("--fts-only", help="Skip Ollama embeddings.")] = False,
+    dry_run: Annotated[
+        bool, typer.Option("--dry-run", help="Preview without writing SQLite.")
+    ] = False,
     json_output: Annotated[bool, typer.Option("--json", help="Emit single-line JSON.")] = False,
     db_path: Annotated[Path | None, typer.Option("--db", help="Override SQLite DB path.")] = None,
 ) -> None:
     """Pull and index Anki Desktop notes via AnkiConnect (:8765)."""
     svc = _build_service(db_path)
     try:
-        res = svc.ingest_anki(query=query, limit=limit, force=force, fts_only=fts_only)
+        res = svc.ingest_anki(
+            query=query,
+            limit=limit,
+            force=force,
+            fts_only=fts_only,
+            dry_run=dry_run,
+        )
         _emit(res, as_json=json_output)
     except AnkiUnavailableError as exc:
         _emit({"ok": False, "error": str(exc)}, as_json=json_output)

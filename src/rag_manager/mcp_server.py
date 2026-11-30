@@ -9,6 +9,7 @@ from mcp.server.mcpserver import MCPServer, ResourceSecurity
 
 from rag_manager.connectors.books import RenderImageMode
 from rag_manager.service import RagService
+from rag_manager.xref import SourceApp
 
 
 def create_mcp_server(service: RagService) -> MCPServer:
@@ -80,5 +81,76 @@ def create_mcp_server(service: RagService) -> MCPServer:
     )
     def rag_resolve_xref(xref_id: str) -> dict[str, Any]:
         return service.resolve_xref(xref_id)
+
+    @mcp.tool(
+        name="rag_ingest_event",
+        description=(
+            "Handle a live Pentagram artifact event (.md, .canvas, .mmd, .drawio, "
+            ".gaussboard, .srt/.vtt, or audio/video) without clobbering canonical files."
+        ),
+    )
+    def rag_ingest_event(
+        source_app: SourceApp,
+        file_path: str,
+        xref_id: str | None = None,
+        event_type: str = "updated",
+        force: bool = False,
+        fts_only: bool = False,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        return service.ingest_event(
+            source_app=source_app,
+            file_path=Path(file_path),
+            xref_id=xref_id,
+            event_type=event_type,
+            force=force,
+            fts_only=fts_only,
+            dry_run=dry_run,
+        )
+
+    @mcp.tool(
+        name="rag_export_note",
+        description="Create a new xref_id-linked reading hub Markdown note in Obsidian Nihon.",
+    )
+    def rag_export_note(book_xref_id: str, overwrite: bool = False) -> dict[str, Any]:
+        return service.export_obsidian_reading_note(book_xref_id, overwrite=overwrite)
+
+    @mcp.tool(
+        name="rag_sync_vault",
+        description="Incrementally scan and index supported files in the Obsidian vault.",
+    )
+    def rag_sync_vault(
+        vault_path: str | None = None,
+        limit: int | None = None,
+        force: bool = False,
+        fts_only: bool = False,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        return service.sync_vault(
+            vault_path=Path(vault_path) if vault_path else None,
+            limit=limit,
+            force=force,
+            fts_only=fts_only,
+            dry_run=dry_run,
+        )
+
+    @mcp.tool(
+        name="rag_ingest_anki",
+        description="Pull and index Anki Desktop notes via AnkiConnect (:8765).",
+    )
+    def rag_ingest_anki(
+        query: str = "deck:*",
+        limit: int | None = None,
+        force: bool = False,
+        fts_only: bool = False,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        return service.ingest_anki(
+            query=query,
+            limit=limit,
+            force=force,
+            fts_only=fts_only,
+            dry_run=dry_run,
+        )
 
     return mcp

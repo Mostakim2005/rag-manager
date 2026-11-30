@@ -26,7 +26,7 @@
 
 ## 3. Repository Directory Structure & Conventions
 * `.github/workflows/` - GitHub Actions CI (`ci.yml` with patch-ready failure report artifact).
-* `src/rag_manager/` - Modular Python source (`config.py`, `db.py`, `embedder.py`, `xref.py`, `service.py`, `ingest/`, `connectors/`, `server.py`, `mcp_server.py`, `cli.py`; planned: `transcribe.py`).
+* `src/rag_manager/` - Modular Python source (`config.py`, `db.py`, `embedder.py`, `xref.py`, `service.py`, `transcribe.py`, `ingest/`, `connectors/`, `server.py`, `mcp_server.py`, `cli.py`).
 * `tests/` - Pytest unit and integration tests with offline fixture mocks for Ollama/Groq/AnkiConnect.
 * `docs/` - Core Markdown documentation suite (`PRODUCT.md`, `ARCHITECTURE.md`, `DECISIONS_AND_TRAPS.md`). Scan with `grep -A 1 "^### \[" docs/`.
 * `preview/` - On-demand interactive HTML/CSS/JS visual previews only when explicitly requested.

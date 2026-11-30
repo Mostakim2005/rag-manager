@@ -29,6 +29,7 @@ from rag_manager.embedder import OllamaUnavailableError
 from rag_manager.jobs import IngestJobManager, get_power_plan_status, set_power_plan
 from rag_manager.mcp_server import create_mcp_server
 from rag_manager.service import RagService
+from rag_manager.transcribe import TranscriptionUnavailableError
 from rag_manager.xref import SourceApp
 
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
@@ -139,6 +140,8 @@ class IngestEventRequest(BaseModel):
     xref_id: str | None = None
     event_type: str = "updated"
     force: bool = False
+    fts_only: bool = False
+    dry_run: bool = False
 
 
 class IngestAnkiRequest(BaseModel):
@@ -146,6 +149,25 @@ class IngestAnkiRequest(BaseModel):
     limit: int | None = Field(default=None, ge=1)
     force: bool = False
     fts_only: bool = False
+    dry_run: bool = False
+
+
+class SyncVaultRequest(BaseModel):
+    vault_path: str | None = None
+    limit: int | None = Field(default=None, ge=1)
+    force: bool = False
+    fts_only: bool = False
+    dry_run: bool = False
+
+
+class IngestMediaRequest(BaseModel):
+    file_path: str = Field(..., min_length=1)
+    source_app: SourceApp = "gaussboard"
+    xref_id: str | None = None
+    language: str | None = None
+    force: bool = False
+    fts_only: bool = False
+    dry_run: bool = False
 
 
 class EnqueueJobsRequest(BaseModel):
@@ -416,6 +438,7 @@ def create_app(
             raise HTTPException(status_code=500, detail=str(exc)) from exc
 
     @app.post("/v1/search")
+    @app.post("/retrieve")
     def post_search(body: SearchRequest) -> dict[str, Any]:
         try:
             return svc.search(
@@ -457,12 +480,14 @@ def create_app(
                 xref_id=body.xref_id,
                 event_type=body.event_type,
                 force=body.force,
+                fts_only=body.fts_only,
+                dry_run=body.dry_run,
             )
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        except OllamaUnavailableError as exc:
+        except (OllamaUnavailableError, TranscriptionUnavailableError) as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
 
     @app.post("/v1/ingest/anki")
@@ -473,8 +498,41 @@ def create_app(
                 limit=body.limit,
                 force=body.force,
                 fts_only=body.fts_only,
+                dry_run=body.dry_run,
             )
         except AnkiUnavailableError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    @app.post("/v1/sync/vault")
+    def post_sync_vault(body: SyncVaultRequest) -> dict[str, Any]:
+        try:
+            return svc.sync_vault(
+                vault_path=Path(body.vault_path) if body.vault_path else None,
+                limit=body.limit,
+                force=body.force,
+                fts_only=body.fts_only,
+                dry_run=body.dry_run,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/v1/ingest/media")
+    def post_ingest_media(body: IngestMediaRequest) -> dict[str, Any]:
+        try:
+            return svc.ingest_media(
+                Path(body.file_path),
+                source_app=body.source_app,
+                xref_id=body.xref_id,
+                language=body.language,
+                force=body.force,
+                fts_only=body.fts_only,
+                dry_run=body.dry_run,
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except (OllamaUnavailableError, TranscriptionUnavailableError) as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
 
     @app.get("/v1/xref/{xref_id}")
