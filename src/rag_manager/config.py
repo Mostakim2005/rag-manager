@@ -134,6 +134,7 @@ class RagConfig:
     books_root: Path | None = None
     obsidian_vault_path: Path | None = None
     database_manager_dir: Path | None = None
+    anki_connect_url: str = "http://127.0.0.1:8765"
     registry: dict[str, Any] = field(default_factory=dict)
 
     @classmethod
@@ -175,6 +176,12 @@ class RagConfig:
         dm_raw = dm_env or (dm_cfg.get("repo") if isinstance(dm_cfg, dict) else None)
         database_manager_dir = Path(str(dm_raw)) if dm_raw else None
 
+        anki_cfg = services.get("ankiConnect", {}) if isinstance(services, dict) else {}
+        anki_connect_url = os.environ.get(
+            "RAG_MANAGER_ANKICONNECT_URL",
+            str(anki_cfg.get("url", "http://127.0.0.1:8765")),
+        ).rstrip("/")
+
         profile = get_thermal_profile(os.environ.get("RAG_MANAGER_THERMAL_PROFILE", "cool"))
         num_thread = max(
             1, int(os.environ.get("RAG_MANAGER_OLLAMA_NUM_THREAD", str(profile.num_thread)))
@@ -203,5 +210,6 @@ class RagConfig:
             books_root=books_root,
             obsidian_vault_path=obsidian_vault_path,
             database_manager_dir=database_manager_dir,
+            anki_connect_url=anki_connect_url,
             registry=registry,
         )

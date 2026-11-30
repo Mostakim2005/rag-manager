@@ -11,6 +11,7 @@ import httpx
 import typer
 
 from rag_manager.config import RagConfig, load_ecosystem_secrets
+from rag_manager.connectors.anki import AnkiUnavailableError
 from rag_manager.connectors.books import RenderImageMode
 from rag_manager.db import IndexStore
 from rag_manager.embedder import OllamaMultimodalClient, OllamaUnavailableError
@@ -300,6 +301,30 @@ def export_note(
     except (ValueError, FileExistsError) as exc:
         _emit({"ok": False, "error": str(exc)}, as_json=json_output)
         raise typer.Exit(code=EXIT_INVALID_INPUT) from exc
+    except Exception as exc:
+        _emit({"ok": False, "error": str(exc)}, as_json=json_output)
+        raise typer.Exit(code=EXIT_RUNTIME_ERROR) from exc
+    finally:
+        svc.close()
+
+
+@app.command("ingest-anki")
+def ingest_anki(
+    query: Annotated[str, typer.Option("--query", help="Anki browser query.")] = "deck:*",
+    limit: Annotated[int | None, typer.Option("--limit", help="Max notes to index.")] = None,
+    force: Annotated[bool, typer.Option("--force", help="Re-index unchanged notes.")] = False,
+    fts_only: Annotated[bool, typer.Option("--fts-only", help="Skip Ollama embeddings.")] = False,
+    json_output: Annotated[bool, typer.Option("--json", help="Emit single-line JSON.")] = False,
+    db_path: Annotated[Path | None, typer.Option("--db", help="Override SQLite DB path.")] = None,
+) -> None:
+    """Pull and index Anki Desktop notes via AnkiConnect (:8765)."""
+    svc = _build_service(db_path)
+    try:
+        res = svc.ingest_anki(query=query, limit=limit, force=force, fts_only=fts_only)
+        _emit(res, as_json=json_output)
+    except AnkiUnavailableError as exc:
+        _emit({"ok": False, "error": str(exc)}, as_json=json_output)
+        raise typer.Exit(code=EXIT_DEPENDENCY_OFFLINE) from exc
     except Exception as exc:
         _emit({"ok": False, "error": str(exc)}, as_json=json_output)
         raise typer.Exit(code=EXIT_RUNTIME_ERROR) from exc

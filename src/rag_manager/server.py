@@ -23,6 +23,7 @@ from pydantic import BaseModel, Field
 
 from rag_manager.catalog import BookCatalogService
 from rag_manager.config import load_ecosystem_secrets
+from rag_manager.connectors.anki import AnkiUnavailableError
 from rag_manager.connectors.books import RenderImageMode
 from rag_manager.embedder import OllamaUnavailableError
 from rag_manager.jobs import IngestJobManager, get_power_plan_status, set_power_plan
@@ -138,6 +139,13 @@ class IngestEventRequest(BaseModel):
     xref_id: str | None = None
     event_type: str = "updated"
     force: bool = False
+
+
+class IngestAnkiRequest(BaseModel):
+    query: str = "deck:*"
+    limit: int | None = Field(default=None, ge=1)
+    force: bool = False
+    fts_only: bool = False
 
 
 class EnqueueJobsRequest(BaseModel):
@@ -455,6 +463,18 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except OllamaUnavailableError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    @app.post("/v1/ingest/anki")
+    def post_ingest_anki(body: IngestAnkiRequest) -> dict[str, Any]:
+        try:
+            return svc.ingest_anki(
+                query=body.query,
+                limit=body.limit,
+                force=body.force,
+                fts_only=body.fts_only,
+            )
+        except AnkiUnavailableError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
 
     @app.get("/v1/xref/{xref_id}")

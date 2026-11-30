@@ -47,7 +47,12 @@
 * **User Intention:** Search spoken explanations inside recorded lectures and jump straight to the matching video timestamp or GaussBoard ink replay timestamp.
 * **Target Integration Point:** `src/rag_manager/transcribe.py` (planned).
 
-### [WISHLIST: Pentagram-App-Connectors] | Aliases: obsidian connector, gaussboard connector, mermaid connector, anki connector, deeptutor connector
-> **1-Line Summary:** Dedicated source adapters reading `Nihon` vault notes (live `:27125` + disk fallback), GaussBoard `.gaussboard`/sidecars, Mermaid Manager `.mmd`/`.drawio`, AnkiConnect (`:8765`), and DeepTutor (`:8001`).
+### [FEATURE: AnkiConnect-Connector] | Aliases: anki connector, ankiconnect, ingest-anki, anki cards
+> **1-Line Summary:** Pulls and indexes Anki Desktop notes via AnkiConnect (`127.0.0.1:8765`) through `rag-manager ingest-anki` and `POST /v1/ingest/anki`, linking `PE_Meta.xrefId` cards to their parent Obsidian notes via `xref_edges`.
+* **Links:** `[SUBSYSTEM: Multimodal-Connectors]`, `[WISHLIST: Pentagram-App-Connectors]`
+* **Verified By:** `tests/test_anki_connector.py :: test_extract_anki_note_artifact_and_html_strip`, `tests/test_anki_connector.py :: test_service_ingest_anki_indexes_and_links_xref`
+
+### [WISHLIST: Pentagram-App-Connectors] | Aliases: obsidian connector, gaussboard connector, mermaid connector, deeptutor connector
+> **1-Line Summary:** Dedicated source adapters reading `Nihon` vault notes (live `:27125` + disk fallback), GaussBoard `.gaussboard`/sidecars, Mermaid Manager `.mmd`/`.drawio`, and DeepTutor (`:8001`).
 * **User Intention:** Ingest each app's native format accurately while keeping every original file owned and edited only by its native app.
-* **Target Integration Point:** `src/rag_manager/connectors/notes.py :: extract_text_artifact` (Markdown/Mermaid ready), plus `gaussboard.py`, `anki.py`, and `deeptutor.py` (planned).
+* **Target Integration Point:** `src/rag_manager/connectors/notes.py :: extract_text_artifact` (Markdown/Mermaid ready), `src/rag_manager/connectors/anki.py :: extract_anki_note_artifact` (AnkiConnect ready), plus `gaussboard.py` and `deeptutor.py` (planned).

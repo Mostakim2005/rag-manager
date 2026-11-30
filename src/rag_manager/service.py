@@ -9,6 +9,10 @@ from typing import Any
 
 from rag_manager import __version__
 from rag_manager.config import THERMAL_PROFILES, RagConfig
+from rag_manager.connectors.anki import (
+    AnkiConnectClient,
+    extract_anki_note_artifact,
+)
 from rag_manager.connectors.books import RenderImageMode
 from rag_manager.connectors.notes import extract_text_artifact
 from rag_manager.db import IndexStore
@@ -339,4 +343,74 @@ class RagService:
             "book_xref_id": book_xref_id,
             "obsidian_uri": obsidian_uri,
             "indexed": event_res,
+        }
+
+    def ingest_anki(
+        self,
+        *,
+        query: str = "deck:*",
+        limit: int | None = None,
+        force: bool = False,
+        fts_only: bool = False,
+        anki_client: AnkiConnectClient | None = None,
+    ) -> dict[str, Any]:
+        """Pull Anki notes via AnkiConnect (:8765), index chunks, and link xref edges."""
+        client = anki_client or AnkiConnectClient(base_url=self.config.anki_connect_url)
+        note_ids = client.find_notes(query)
+        if limit is not None and limit > 0:
+            note_ids = note_ids[:limit]
+
+        indexed = 0
+        skipped = 0
+        linked_edges = 0
+        batch_size = 50
+        for start in range(0, len(note_ids), batch_size):
+            batch = client.notes_info(note_ids[start : start + batch_size])
+            for note_info in batch:
+                if "noteId" not in note_info:
+                    continue
+                payload = extract_anki_note_artifact(note_info)
+                with self._write_lock:
+                    if (
+                        not force
+                        and self.store.get_artifact_hash(payload.source_uri)
+                        == payload.content_hash
+                    ):
+                        skipped += 1
+                        continue
+                    embeddings: list[list[float]] = [[] for _ in payload.chunks]
+                    model_used = ""
+                    if not fts_only:
+                        try:
+                            embeddings = [
+                                self.embedder.embed_text(chunk.text_content, is_query=False)
+                                for chunk in payload.chunks
+                            ]
+                            model_used = self.embedder.model
+                        except OllamaUnavailableError:
+                            embeddings = [[] for _ in payload.chunks]
+                            model_used = ""
+                    self.store.upsert_artifact(
+                        payload,
+                        embeddings=embeddings,
+                        embedding_model=model_used,
+                    )
+                    linked_xref = str(payload.metadata.get("linked_xref_id") or "").strip()
+                    if linked_xref:
+                        self.store.upsert_xref_edge(
+                            payload.xref_id,
+                            linked_xref,
+                            "card_for_note",
+                            "anki",
+                        )
+                        linked_edges += 1
+                    indexed += 1
+
+        return {
+            "ok": True,
+            "query": query,
+            "total_notes": len(note_ids),
+            "indexed": indexed,
+            "skipped": skipped,
+            "linked_edges": linked_edges,
         }
