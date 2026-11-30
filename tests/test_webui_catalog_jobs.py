@@ -300,9 +300,14 @@ def test_pipeline_honors_inter_batch_delay(tmp_path: Path, monkeypatch: pytest.M
     sleeps: list[float] = []
     monkeypatch.setattr("rag_manager.ingest.pipeline.time.sleep", lambda s: sleeps.append(s))
 
-    res = svc.ingest_book(long_epub, profile="balanced")
-    assert res.text_chunks > 8
-    assert sleeps.count(0.125) == (res.text_chunks - 1) // 8
+    res_cool = svc.ingest_book(long_epub, profile="cool")
+    assert res_cool.text_chunks > 4
+    assert sleeps.count(0.025) == (res_cool.text_chunks - 1) // 4
+
+    sleeps.clear()
+    res_bal = svc.ingest_book(long_epub, profile="balanced", force=True)
+    assert res_bal.text_chunks == res_cool.text_chunks
+    assert sleeps == []
 
 
 def _png_bytes(size: tuple[int, int], color: str) -> bytes:

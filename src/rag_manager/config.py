@@ -41,23 +41,21 @@ THERMAL_PROFILES: dict[ThermalProfileName, ThermalProfile] = {
         name="cool",
         num_thread=6,
         batch_size=4,
-        delay_ms=250,
-        image_delay_ms=750,
+        delay_ms=25,
+        image_delay_ms=0,
         target_max_freq_mhz=3850,
         description=(
-            "Default ~55 C profile: 6 threads, micro-batch 4, 250ms text / 750ms image rest."
+            "Default ~55 C profile: 6 threads, micro-batch 4, 25ms text / 0ms image cooldown."
         ),
     ),
     "balanced": ThermalProfile(
         name="balanced",
         num_thread=6,
         batch_size=8,
-        delay_ms=125,
-        image_delay_ms=450,
+        delay_ms=0,
+        image_delay_ms=0,
         target_max_freq_mhz=3950,
-        description=(
-            "Faster <65 C profile: 6 threads, batch 8, trimmed 125ms text / 450ms image rest."
-        ),
+        description=("Faster <65 C profile: 6 threads, batch 8, zero artificial sleep cooldowns."),
     ),
 }
 
@@ -131,8 +129,8 @@ class RagConfig:
     thermal_profile: ThermalProfileName = "cool"
     embed_num_thread: int = 6
     embed_batch_size: int = 4
-    embed_delay_ms: int = 250
-    embed_image_delay_ms: int = 750
+    embed_delay_ms: int = 25
+    embed_image_delay_ms: int = 0
     books_root: Path | None = None
     obsidian_vault_path: Path | None = None
     database_manager_dir: Path | None = None

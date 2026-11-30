@@ -159,8 +159,8 @@ def test_embedder_applies_thermal_cooldown_delays(monkeypatch: pytest.MonkeyPatc
 def test_thermal_profiles_and_per_call_override(monkeypatch: pytest.MonkeyPatch) -> None:
     cool = get_thermal_profile("cool")
     balanced = get_thermal_profile("balanced")
-    assert cool.batch_size == 4 and cool.delay_ms == 250
-    assert balanced.batch_size == 8 and balanced.delay_ms == 125
+    assert cool.batch_size == 4 and cool.delay_ms == 25 and cool.image_delay_ms == 0
+    assert balanced.batch_size == 8 and balanced.delay_ms == 0 and balanced.image_delay_ms == 0
     with pytest.raises(ValueError, match="Unknown thermal profile"):
         get_thermal_profile("turbo")
 
@@ -175,15 +175,15 @@ def test_thermal_profiles_and_per_call_override(monkeypatch: pytest.MonkeyPatch)
         return httpx.Response(404)
 
     client = httpx.Client(base_url="http://127.0.0.1:11434", transport=httpx.MockTransport(handler))
-    embedder = OllamaMultimodalClient(num_thread=6, delay_ms=250, image_delay_ms=750, client=client)
-    # 10 items with balanced batch=8 takes 2 batches -> exactly 1 sleep of 125ms
+    embedder = OllamaMultimodalClient(num_thread=6, delay_ms=25, image_delay_ms=0, client=client)
+    # 10 items with cool batch=4 takes 3 batches -> 2 sleeps of 25ms
     vecs = embedder.embed_texts(
         [f"t{i}" for i in range(10)],
-        batch_size=balanced.batch_size,
-        delay_ms=balanced.delay_ms,
+        batch_size=cool.batch_size,
+        delay_ms=cool.delay_ms,
     )
     assert len(vecs) == 10
-    assert sleeps == [0.125]
+    assert sleeps == [0.025, 0.025]
 
 
 def test_parse_filename_and_chunking() -> None:
