@@ -373,8 +373,7 @@ class RagService:
                 with self._write_lock:
                     if (
                         not force
-                        and self.store.get_artifact_hash(payload.source_uri)
-                        == payload.content_hash
+                        and self.store.get_artifact_hash(payload.source_uri) == payload.content_hash
                     ):
                         skipped += 1
                         continue
