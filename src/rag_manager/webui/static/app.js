@@ -8,7 +8,8 @@
     totalMatched: 0,
     books: [],
     selected: new Set(),
-    pollTimer: null,
+    eventSource: null,
+    lastHistorySig: null,
   };
 
   function el(tag, className, text) {
@@ -39,10 +40,16 @@
   }
 
   function applyTheme(theme) {
-    document.documentElement.setAttribute("data-theme", theme);
-    localStorage.setItem("rag_theme", theme);
+    const normalized = theme === "dark" ? "dark" : "light";
+    document.documentElement.setAttribute("data-theme", normalized);
+    document.documentElement.style.colorScheme = normalized;
+    const schemeMeta = document.querySelector('meta[name="color-scheme"]');
+    if (schemeMeta) {
+      schemeMeta.setAttribute("content", normalized);
+    }
+    localStorage.setItem("rag_theme", normalized);
     document.getElementById("theme-toggle").textContent =
-      theme === "dark" ? "Light Mode" : "Dark Mode";
+      normalized === "dark" ? "Light Mode" : "Dark Mode";
   }
 
   function initTheme() {
@@ -170,7 +177,7 @@
     if (!state.books.length) {
       const tr = el("tr");
       const td = el("td", "empty-cell", "No books match the current filters.");
-      td.colSpan = 6;
+      td.colSpan = 7;
       tr.appendChild(td);
       tbody.appendChild(tr);
     } else {
@@ -189,13 +196,29 @@
         });
         tdChk.appendChild(chk);
 
+        const tdCov = el("td");
+        const covWrap = el("div", "book-cover-wrap");
+        const covImg = document.createElement("img");
+        covImg.className = "book-cover-img";
+        covImg.loading = "lazy";
+        covImg.decoding = "async";
+        covImg.alt = "";
+        covImg.src = `/v1/assets/book-cover?path=${encodeURIComponent(book.file_path)}&token=${encodeURIComponent(uiToken)}`;
+        covImg.addEventListener("error", () => {
+          covWrap.textContent = book.format || "BOOK";
+        });
+        covWrap.appendChild(covImg);
+        tdCov.appendChild(covWrap);
+
         const tdTitle = el("td");
         tdTitle.appendChild(el("div", "book-title", book.title));
         tdTitle.appendChild(el("div", "book-author", book.author));
 
         const tdDomain = el("td");
         tdDomain.appendChild(el("div", "", book.domain));
-        tdDomain.appendChild(el("div", "book-author", book.subfolder));
+        if (book.subfolder && book.subfolder !== ".") {
+          tdDomain.appendChild(el("div", "book-author", book.subfolder));
+        }
 
         const tdFmt = el("td", "", `${book.format} · ${book.size_str}`);
         const tdStatus = el("td");
@@ -222,7 +245,7 @@
         }
         tdAct.appendChild(actWrap);
 
-        tr.append(tdChk, tdTitle, tdDomain, tdFmt, tdStatus, tdAct);
+        tr.append(tdChk, tdCov, tdTitle, tdDomain, tdFmt, tdStatus, tdAct);
         tbody.appendChild(tr);
       });
     }
@@ -257,7 +280,7 @@
       document.getElementById("chk-all").checked = false;
       renderQueueState(res);
       renderCatalogRows();
-      ensurePolling();
+      connectJobStream();
     } catch (err) {
       showToast(`Queue failed: ${err.message}`);
     }
@@ -316,13 +339,13 @@
 
     const list = document.getElementById("queue-list");
     list.innerHTML = "";
-    queued.slice(0, 6).forEach((j) => {
+    queued.forEach((j) => {
       const row = el("div", "queue-item");
       row.appendChild(el("span", "", `Queued: ${j.title} (${j.profile})`));
       row.appendChild(el("span", "badge badge-info", "queued"));
       list.appendChild(row);
     });
-    history.slice(0, 4).forEach((j) => {
+    history.forEach((j) => {
       const row = el("div", "queue-item");
       const msg =
         j.status === "completed" && j.result
@@ -333,27 +356,43 @@
       row.appendChild(el("span", badgeCls, j.status));
       list.appendChild(row);
     });
+
+    const historySig = history.map((j) => `${j.job_id}:${j.status}`).join("|");
+    if (state.lastHistorySig !== null && historySig !== state.lastHistorySig) {
+      refreshCatalog();
+      refreshHealth();
+    }
+    state.lastHistorySig = historySig;
   }
 
-  async function pollJobs() {
-    try {
-      const data = await apiFetch("/v1/jobs");
-      renderQueueState(data);
-      const running = Boolean(data.active) || (data.queued && data.queued.length > 0);
-      if (!running && state.pollTimer) {
-        clearInterval(state.pollTimer);
-        state.pollTimer = null;
-        await Promise.all([refreshCatalog(), refreshHealth()]);
+  function disconnectJobStream() {
+    if (state.eventSource) {
+      state.eventSource.close();
+      state.eventSource = null;
+    }
+  }
+
+  function connectJobStream() {
+    if (document.hidden || state.eventSource) {
+      return;
+    }
+    const url = `/v1/jobs/stream?token=${encodeURIComponent(uiToken)}`;
+    const es = new EventSource(url);
+    es.onmessage = (evt) => {
+      try {
+        const data = JSON.parse(evt.data);
+        renderQueueState(data);
+      } catch {
+        // Ignore malformed SSE payloads
       }
-    } catch {
-      // Ignore transient poll errors
-    }
-  }
-
-  function ensurePolling() {
-    if (!state.pollTimer) {
-      state.pollTimer = setInterval(pollJobs, 1500);
-    }
+    };
+    es.onerror = () => {
+      // Browser auto-reconnects if tab stays open; close cleanly when hidden
+      if (document.hidden) {
+        disconnectJobStream();
+      }
+    };
+    state.eventSource = es;
   }
 
   async function runSearch(evt) {
@@ -527,7 +566,18 @@
     initTheme();
     initTabs();
     wireEvents();
-    await Promise.all([refreshHealth(), refreshCatalog(), pollJobs()]);
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) {
+        disconnectJobStream();
+      } else {
+        refreshHealth();
+        refreshCatalog();
+        connectJobStream();
+      }
+    });
+    const jobsPromise = apiFetch("/v1/jobs").then(renderQueueState).catch(() => {});
+    await Promise.all([refreshHealth(), refreshCatalog(), jobsPromise]);
+    connectJobStream();
   }
 
   boot();

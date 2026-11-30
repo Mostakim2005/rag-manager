@@ -80,9 +80,9 @@ flowchart TB
   * `src/rag_manager/server.py :: verify_loopback_request`
   * `src/rag_manager/server.py :: create_app`
 
-### [SUBSYSTEM: Loopback-Web-UI-And-Queue] | Aliases: web ui, catalog join, embed queue, pause resume cancel, power plan, diagram lightbox
-> **1-Line Summary:** Joins `E:\Books\catalogs\catalog_index.json` against SQLite indexed artifacts for live filtering, drives sequential Pause/Resume/Cancel ingestion jobs, serves confined PNG diagram previews, and toggles Windows CPU power schemes from one loopback FastAPI page.
-* **Plain-English Walkthrough:** Opening `http://127.0.0.1:27130/` serves the zero-build Vanilla UI with `rag-ui-token` embedded in `<meta>`. `BookCatalogService` joins `catalog_index.json` (reloaded only when file mtime/size changes) against `IndexStore.get_indexed_books_by_path` to tag every book as `embedded`, `not_embedded`, or `modified`. Queued books execute one at a time inside `IngestJobManager` so single-writer SQLite and Ollama 6-thread thermals remain predictable, polling progress/ETA and respecting Pause/Resume/Cancel between chunks (`IngestCancelledError`). Search results link directly to confined PNG renders (`/v1/assets/page-image/{chunk_id}`) and one-click Obsidian Reading Hub export.
+### [SUBSYSTEM: Loopback-Web-UI-And-Queue] | Aliases: web ui, catalog join, book covers, sse stream, embed queue, pause resume cancel, power plan, diagram lightbox
+> **1-Line Summary:** Joins `E:\Books\catalogs\catalog_index.json`, `Database Manager` pre-indexed EPUB cover offsets, shared `E:\Books\catalogs\covers\` PDF thumbnails, and SQLite state; streams `~0.5 s` SSE queue progress; and controls Light/Dark themes and Windows power schemes from one FastAPI page.
+* **Plain-English Walkthrough:** Opening `http://127.0.0.1:27130/` serves the zero-build Vanilla UI with `rag-ui-token` and dynamically updated `<meta name="color-scheme">` overriding `m3-tokens.css`. `BookCatalogService` joins `catalog_index.json` and `Database Manager/data/book/local_library.json` (read-only) against `IndexStore.get_indexed_books_by_path`, while `/v1/assets/book-cover` streams EPUB covers directly from `.epub` zips and lazily caches PDF Page-1 JPEGs under `E:\Books\catalogs\covers\`. `GET /v1/jobs/stream` uses a condition variable to push queue/chunk progress via SSE at `~0.45 s` intervals while active (zero idle polling, pausing when the browser tab is hidden) inside a full scrollable queue list.
 
 ```mermaid
 flowchart LR
@@ -92,31 +92,40 @@ flowchart LR
     classDef outputNode fill:#15803d,stroke:#14532d,color:#ffffff
     classDef infraNode fill:#7c3aed,stroke:#4c1d95,color:#ffffff
 
-    UI([Browser Web UI / Future Electron]):::startNode -->|ui_token + same-origin| API[FastAPI Routes /v1/catalog & /v1/jobs]:::processNode
-    API -->|mtime+size cached JSON join| CAT[BookCatalogService]:::processNode
+    UI([Browser Web UI / Future Electron]):::startNode -->|ui_token + EventSource SSE| API[FastAPI Routes + /v1/jobs/stream]:::processNode
+    API -->|read-only JSON join & covers| CAT[BookCatalogService + DB Manager offsets]:::processNode
     API -->|enqueue / pause / cancel| QUEUE[IngestJobManager Single Worker]:::processNode
     API -->|cool / balanced / atlas| PWR[powercfg /setactive]:::infraNode
+    CAT -->|PDF page 1 cache| COV[(E:\\Books\\catalogs\\covers)]:::outputNode
     CAT <-->|embedded paths & sizes| DB[(SQLite WAL + RAM Matrix Cache)]:::outputNode
-    QUEUE -->|chunk callbacks & Ollama 6-thread| DB
+    QUEUE -->|backfill reuse + Ollama 6-thread| DB
 
     subgraph Legend["Legend (Color Guide)"]
         L1([Blue = Web UI Surface]):::startNode
-        L2[Teal = Catalog Join & Job Worker]:::processNode
+        L2[Teal = Catalog Join, Covers & Job Worker]:::processNode
         L3[Purple = Thermal Power Plan Control]:::infraNode
-        L4[(Green = Single-Writer SQLite + Cache)]:::outputNode
+        L4[(Green = Shared Covers & SQLite Store)]:::outputNode
     end
 ```
 
 * **Code Anchors:**
   * `src/rag_manager/catalog.py :: BookCatalogService`
+  * `src/rag_manager/catalog.py :: get_book_cover`
   * `src/rag_manager/jobs.py :: IngestJobManager`
+  * `src/rag_manager/jobs.py :: wait_for_update`
   * `src/rag_manager/jobs.py :: get_power_plan_status`
   * `src/rag_manager/jobs.py :: set_power_plan`
+  * `src/rag_manager/server.py :: stream_jobs`
+  * `src/rag_manager/server.py :: get_book_cover_asset`
   * `src/rag_manager/ingest/pipeline.py :: IngestCancelledError`
+  * `src/rag_manager/connectors/books.py :: _select_pdf_visual_pages`
+  * `src/rag_manager/connectors/books.py :: extract_epub_book`
   * `src/rag_manager/db.py :: _get_or_load_vector_matrix`
+  * `src/rag_manager/db.py :: get_cached_chunk_vectors`
   * `src/rag_manager/db.py :: get_indexed_books_by_path`
   * `src/rag_manager/webui/static/index.html :: power-plan-select`
   * `src/rag_manager/webui/static/app.js :: renderQueueState`
+  * `src/rag_manager/webui/static/app.js :: connectJobStream`
 
 ### [FLOW: Multimodal-Ingest-And-Xref-Sync] | Aliases: ingest pipeline, embeddinggemma-2, groq whisper, xref_id, rrf
 > **1-Line Summary:** Ingests changed notes, diagrams, boards, PDFs, Anki cards, or lecture media incrementally by content hash, writes multimodal embeddings and `xref_id` edges into SQLite WAL, and exposes them instantly across the Pentagram.

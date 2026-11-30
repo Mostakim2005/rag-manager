@@ -3,6 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="color-scheme" content="light dark" />
   <meta name="rag-ui-token" content="__RAG_UI_TOKEN__" />
   <title>RAG Manager · Alexandria & Pentagram Hub</title>
   <link rel="icon" type="image/svg+xml" href="/static/logo.svg" />
@@ -127,16 +128,17 @@
               </select>
             </label>
             <label class="inline-field">
-              <span>PDF Images</span>
-              <select id="ingest-images" aria-label="PDF page image mode">
-                <option value="auto" selected>Auto Diagrams</option>
-                <option value="none">Text Only</option>
-                <option value="all">All Pages</option>
+              <span>Book Images</span>
+              <select id="ingest-images" aria-label="Book image embedding mode" title="Auto embeds all EPUB figures and PDF diagrams, charts &amp; scans while skipping plain text blocks and repeating ornaments.">
+                <option value="auto" selected>Smart Figures &amp; Scans</option>
+                <option value="all">All Pages / All Images</option>
+                <option value="none">Text Only (Skip Images)</option>
               </select>
             </label>
-            <label class="inline-field">
-              <span>Max PNGs</span>
-              <input id="ingest-max-pages" type="number" min="0" max="200" value="8" />
+            <label class="inline-field" title="0 = embed every detected diagram, chart, equation, scan &amp; EPUB figure; enter a number (like 8 or 25) to cap per book.">
+              <span>Max Images</span>
+              <input id="ingest-max-pages" type="number" min="0" max="500" value="0" />
+              <span class="hint-chip">0 = all</span>
             </label>
             <button id="btn-select-page" class="btn btn-ghost" type="button">Select Visible</button>
             <button id="btn-clear-sel" class="btn btn-ghost" type="button">Clear</button>
@@ -151,6 +153,7 @@
             <thead>
               <tr>
                 <th class="col-check"><input id="chk-all" type="checkbox" aria-label="Toggle all visible books" /></th>
+                <th class="col-cover">Cover</th>
                 <th>Title &amp; Author</th>
                 <th>Domain / Path</th>
                 <th>Format</th>
@@ -159,7 +162,7 @@
               </tr>
             </thead>
             <tbody id="catalog-tbody">
-              <tr><td colspan="6" class="empty-cell">Loading Alexandria catalog…</td></tr>
+              <tr><td colspan="7" class="empty-cell">Loading Alexandria catalog…</td></tr>
             </tbody>
           </table>
         </div>

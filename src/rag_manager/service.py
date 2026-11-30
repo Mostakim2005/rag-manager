@@ -116,10 +116,11 @@ class RagService:
         file_path: Path,
         *,
         render_images: RenderImageMode = "auto",
-        max_image_pages: int | None = 20,
+        max_image_pages: int | None = None,
         max_pages: int | None = None,
         profile: str | None = None,
         force: bool = False,
+        backfill_images: bool = False,
     ) -> IngestResult:
         """Ingest or skip a PDF/EPUB book under the single-writer lock."""
         with self._write_lock:
@@ -134,6 +135,7 @@ class RagService:
                     max_pages=max_pages,
                     profile=profile,
                     force=force,
+                    backfill_images=backfill_images,
                 )
             return ingest_book_file(
                 file_path,
@@ -148,6 +150,7 @@ class RagService:
                 delay_ms=self.embedder.delay_ms,
                 image_delay_ms=self.embedder.image_delay_ms,
                 force=force,
+                backfill_images=backfill_images,
             )
 
     def ingest_event(

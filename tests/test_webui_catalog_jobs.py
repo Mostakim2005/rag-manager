@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import re
 import time
@@ -15,8 +16,9 @@ import pytest
 from fastapi.testclient import TestClient
 from PIL import Image, ImageDraw
 
-from rag_manager.catalog import BookCatalogService
+from rag_manager.catalog import BookCatalogService, compute_alexandria_cover_id
 from rag_manager.config import RagConfig
+from rag_manager.connectors.books import _PdfPageSignals, _select_pdf_visual_pages
 from rag_manager.db import IndexStore
 from rag_manager.embedder import OllamaMultimodalClient
 from rag_manager.jobs import IngestJobManager, set_power_plan
@@ -301,3 +303,238 @@ def test_pipeline_honors_inter_batch_delay(tmp_path: Path, monkeypatch: pytest.M
     res = svc.ingest_book(long_epub, profile="balanced")
     assert res.text_chunks > 8
     assert sleeps.count(0.125) == (res.text_chunks - 1) // 8
+
+
+def _png_bytes(size: tuple[int, int], color: str) -> bytes:
+    buf = io.BytesIO()
+    Image.new("RGB", size, color=color).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def _write_rich_epub(path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    logo = _png_bytes((120, 80), "blue")
+    cap_sym = _png_bytes((100, 40), "red")
+    diag = _png_bytes((320, 220), "green")
+    tiny = _png_bytes((16, 16), "black")
+    banner = _png_bytes((400, 24), "gray")
+    cover = _png_bytes((240, 340), "purple")
+
+    with zipfile.ZipFile(path, "w") as zf:
+        zf.writestr(
+            "META-INF/container.xml",
+            """<?xml version="1.0"?>
+            <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+              <rootfiles>
+                <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+              </rootfiles>
+            </container>""",
+        )
+        zf.writestr(
+            "OEBPS/content.opf",
+            """<?xml version="1.0" encoding="utf-8"?>
+            <package xmlns="http://www.idpf.org/2007/opf" version="2.0">
+              <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+                <meta name="cover" content="cov-img"/>
+              </metadata>
+              <manifest>
+                <item id="cov-img" href="images/cover.png" media-type="image/png"/>
+                <item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+                <item id="c2" href="ch2.xhtml" media-type="application/xhtml+xml"/>
+                <item id="c3" href="ch3.xhtml" media-type="application/xhtml+xml"/>
+                <item id="c4" href="ch4.xhtml" media-type="application/xhtml+xml"/>
+                <item id="c5" href="ch5.xhtml" media-type="application/xhtml+xml"/>
+              </manifest>
+              <spine>
+                <itemref idref="c1"/><itemref idref="c2"/><itemref idref="c3"/>
+                <itemref idref="c4"/><itemref idref="c5"/>
+              </spine>
+            </package>""",
+        )
+        zf.writestr("OEBPS/images/cover.png", cover)
+        zf.writestr("OEBPS/images/logo.png", logo)
+        zf.writestr("OEBPS/images/cap.png", cap_sym)
+        zf.writestr("OEBPS/images/diag.png", diag)
+        zf.writestr("OEBPS/images/tiny.png", tiny)
+        zf.writestr("OEBPS/images/banner.png", banner)
+        zf.writestr(
+            "OEBPS/ch1.xhtml",
+            "<html><body><h1>Ch 1</h1><img src='images/logo.png' alt='image'/>"
+            "<img src='images/cap.png'/><p>Capacitor symbol diagram</p></body></html>",
+        )
+        zf.writestr(
+            "OEBPS/ch2.xhtml",
+            "<html><body><h1>Ch 2</h1><img src='images/logo.png'/>"
+            "<figure><img src='images/diag.png'/>"
+            "<figcaption>Diode curve chart</figcaption></figure></body></html>",
+        )
+        zf.writestr(
+            "OEBPS/ch3.xhtml",
+            "<html><body><h1>Ch 3</h1><img src='images/logo.png'/><img src='images/tiny.png'/>"
+            "<p>Bullet ornament chapter.</p></body></html>",
+        )
+        zf.writestr(
+            "OEBPS/ch4.xhtml",
+            "<html><body><h1>Ch 4</h1><img src='images/logo.png'/><img src='images/banner.png'/>"
+            "<p>Horizontal rule separator.</p></body></html>",
+        )
+        zf.writestr(
+            "OEBPS/ch5.xhtml", "<html><body><h1>Ch 5</h1><p>Summary chapter.</p></body></html>"
+        )
+
+
+def test_book_covers_reuse_database_manager_and_lazy_pdf_cache(tmp_path: Path) -> None:
+    svc, _, b2 = _setup_env(tmp_path)
+    books_root = svc.config.books_root
+    assert books_root is not None
+
+    rich_epub = books_root / "Learning" / "Circuit Guide - Jane Doe.epub"
+    _write_rich_epub(rich_epub)
+
+    # Update catalog_index.json with subfolder "." case & rich EPUB entry
+    cat_file = books_root / "catalogs" / "catalog_index.json"
+    entries = json.loads(cat_file.read_text(encoding="utf-8"))
+    entries[0]["subfolder"] = "."
+    rich_entry = {
+        "domain": "Learning",
+        "subfolder": ".",
+        "format": "EPUB",
+        "size_bytes": rich_epub.stat().st_size,
+        "size_str": "5.0 KB",
+        "title": "Circuit Guide",
+        "author": "Jane Doe",
+        "path": str(rich_epub),
+        "relative_path": "Learning/Circuit Guide - Jane Doe.epub",
+    }
+    entries.append(rich_entry)
+    cat_file.write_text(json.dumps(entries), encoding="utf-8")
+
+    # Configure mock Database Manager local_library.json with pre-indexed EPUB cover offset
+    dm_dir = tmp_path / "DatabaseManager"
+    loc_file = dm_dir / "data" / "book" / "local_library.json"
+    loc_file.parent.mkdir(parents=True, exist_ok=True)
+    rich_id = compute_alexandria_cover_id(rich_entry)
+    loc_file.write_text(
+        json.dumps(
+            {
+                "entries": {
+                    rich_id: {
+                        "local_path": str(rich_epub),
+                        "epub_cover_member": "OEBPS/images/cover.png",
+                    }
+                },
+                "domain_covers": {},
+            }
+        ),
+        encoding="utf-8",
+    )
+    svc.config.database_manager_dir = dm_dir
+
+    app = create_app(svc, api_token="persistent-token", expected_port=27130)
+    with TestClient(app, base_url="http://127.0.0.1:27130") as client:
+        r_html = client.get("/")
+        m = re.search(r'name="rag-ui-token"\s+content="([^"]+)"', r_html.text)
+        assert m is not None
+        ui_token = m.group(1)
+        ui_headers = {"Authorization": f"Bearer {ui_token}", "Origin": "http://127.0.0.1:27130"}
+
+        # Stray "." subfolder must be omitted cleanly
+        cat_items = client.get("/v1/catalog", headers=ui_headers).json()["books"]
+        assert all(item["subfolder"] != "." for item in cat_items)
+
+        # EPUB cover served cleanly out of zip via Database Manager offset
+        r_ep = client.get(f"/v1/assets/book-cover?path={rich_epub}&token={ui_token}")
+        assert r_ep.status_code == 200
+        assert r_ep.headers.get("content-type", "").startswith("image/png")
+
+        # PDF cover lazily generated into E:\Books\catalogs\covers\<alex_id>.jpg
+        r_pdf = client.get(f"/v1/assets/book-cover?path={b2}&token={ui_token}")
+        assert r_pdf.status_code == 200
+        assert r_pdf.headers.get("content-type") == "image/jpeg"
+        saved_covers = list((books_root / "catalogs" / "covers").glob("alex-*.jpg"))
+        assert len(saved_covers) == 1
+
+        # Path traversal outside books_root must fail
+        outside = tmp_path / "secret.pdf"
+        outside.write_bytes(b"secret")
+        assert (
+            client.get(f"/v1/assets/book-cover?path={outside}&token={ui_token}").status_code == 404
+        )
+
+        # Live SSE jobs stream emits initial state cleanly
+        with client.stream("GET", f"/v1/jobs/stream?token={ui_token}") as stream_resp:
+            assert stream_resp.status_code == 200
+            first_data = ""
+            for line in stream_resp.iter_lines():
+                if line.startswith("data: "):
+                    first_data = line[6:]
+                    break
+            assert first_data
+            snap = json.loads(first_data)
+            assert "paused" in snap and "queued" in snap and "history" in snap
+
+
+def test_epub_figure_extraction_dedup_and_backfill_reuses_text_vectors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    svc, _, _ = _setup_env(tmp_path)
+    books_root = svc.config.books_root
+    assert books_root is not None
+    rich_epub = books_root / "Learning" / "Circuit Guide - Jane Doe.epub"
+    _write_rich_epub(rich_epub)
+
+    # First pass text-only
+    r1 = svc.ingest_book(rich_epub, render_images="none")
+    assert r1.text_chunks >= 5
+    assert r1.image_chunks == 0
+
+    # Spy on embedder calls during backfill_images=True: text vectors must be 100% reused
+    text_calls: list[int] = []
+    orig_embed_texts = svc.embedder.embed_texts
+
+    def spy_texts(texts: list[str], **kwargs: object) -> list[list[float]]:
+        text_calls.append(len(texts))
+        return orig_embed_texts(texts, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(svc.embedder, "embed_texts", spy_texts)
+    r2 = svc.ingest_book(
+        rich_epub, render_images="auto", max_image_pages=None, backfill_images=True
+    )
+    assert text_calls == []
+    # Repeated logo (>=3 chapters), tiny (16x16), and thin rule (400x24) filtered;
+    # Capacitor symbol (100x40) and Diode chart (320x220) kept.
+    assert r2.image_chunks == 2
+
+
+def test_pdf_repeating_border_false_positive_filter() -> None:
+    candidates: list[_PdfPageSignals] = []
+    # 12 prose pages sharing repeating 58 border paths (like Six Easy Pieces), plus 1 watermark
+    for p in range(1, 15):
+        if p == 4:
+            # Blank divider page (0 chars, 0 paths, 0 images) -> must be skipped
+            candidates.append(_PdfPageSignals(p, "", 0, [], 0, 0, False))
+        elif p == 7:
+            # Diagram page with explicit caption & extra vector drawing objects
+            candidates.append(
+                _PdfPageSignals(p, "Figure 1-4 Schematic\nVoltage...", 650, [], 129, 4, True)
+            )
+        elif p == 10:
+            # Embedded unique bitmap figure
+            candidates.append(
+                _PdfPageSignals(p, "As shown below.", 400, [(320, 240)], 58, 1, False)
+            )
+        else:
+            # Prose page mentioning Figure, repeating watermark (180, 40) and 58 border paths
+            candidates.append(
+                _PdfPageSignals(
+                    p, "See Figure 1-4 for details. " * 20, 560, [(180, 40)], 58, 1, False
+                )
+            )
+
+    selected = _select_pdf_visual_pages(
+        candidates,
+        render_images="auto",
+        total_processed=len(candidates),
+        has_text_chunks=True,
+    )
+    assert [p for p, _ in selected] == [7, 10]

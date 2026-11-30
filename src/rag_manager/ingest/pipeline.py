@@ -77,13 +77,14 @@ def ingest_book_file(
     embedder: OllamaMultimodalClient,
     cache_dir: Path,
     render_images: RenderImageMode = "auto",
-    max_image_pages: int | None = 20,
+    max_image_pages: int | None = None,
     max_pages: int | None = None,
     profile: str | None = None,
     batch_size: int | None = None,
     delay_ms: int | None = None,
     image_delay_ms: int | None = None,
     force: bool = False,
+    backfill_images: bool = False,
     progress_cb: Callable[[int, int, str], None] | None = None,
     pause_event: threading.Event | None = None,
     cancel_event: threading.Event | None = None,
@@ -104,7 +105,7 @@ def ingest_book_file(
 
     content_hash = compute_file_sha256(resolved)
     source_uri = resolved.as_uri()
-    if not force:
+    if not force and not backfill_images:
         existing_hash = store.get_artifact_hash(source_uri)
         if existing_hash == content_hash:
             stats = store.stats()
@@ -140,15 +141,47 @@ def ingest_book_file(
     payload.metadata["file_size"] = st.st_size
     payload.metadata["file_mtime_ns"] = st.st_mtime_ns
 
-    embeddings: list[list[float]] = []
     total = len(payload.chunks)
+    vec_by_idx: dict[int, list[float]] = {}
+    if backfill_images and not force:
+        cached_vecs = store.get_cached_chunk_vectors(
+            source_uri,
+            content_hash=content_hash,
+            embedding_model=embedder.model,
+        )
+        for i, chunk in enumerate(payload.chunks):
+            key = (chunk.modality, chunk.page_number, chunk.text_content)
+            if key in cached_vecs:
+                vec_by_idx[i] = cached_vecs[key]
+        if len(vec_by_idx) == total and len(cached_vecs) == total:
+            return IngestResult(
+                status="skipped_unchanged",
+                artifact_id=None,
+                xref_id=payload.xref_id,
+                title=payload.title,
+                author=payload.author,
+                file_path=str(resolved),
+                content_hash=content_hash,
+                text_chunks=0,
+                image_chunks=0,
+                total_chunks=total,
+                embedding_model=embedder.model,
+                thermal_profile=resolved_profile,
+                elapsed_seconds=time.perf_counter() - t0,
+            )
+
+    embeddings: list[list[float]] = []
     text_indices = [
-        i for i, c in enumerate(payload.chunks) if not (c.modality == "page_image" and c.image_path)
+        i
+        for i, c in enumerate(payload.chunks)
+        if i not in vec_by_idx and not (c.modality == "page_image" and c.image_path)
     ]
     image_indices = [
-        i for i, c in enumerate(payload.chunks) if c.modality == "page_image" and c.image_path
+        i
+        for i, c in enumerate(payload.chunks)
+        if i not in vec_by_idx and c.modality == "page_image" and c.image_path
     ]
-    vec_by_idx: dict[int, list[float]] = {}
+    reused_count = len(vec_by_idx)
 
     # Embed text chunks sequentially in bounded small batches with gentle cooldown.
     step = max(resolved_batch, 1)
@@ -160,7 +193,7 @@ def ingest_book_file(
             _wait_if_paused_or_cancelled(pause_event, cancel_event)
         group = text_indices[pos : pos + step]
         if progress_cb is not None:
-            progress_cb(min(pos + len(group), total), total, "text")
+            progress_cb(min(reused_count + pos + len(group), total), total, "text")
         vecs = embedder.embed_texts(
             [payload.chunks[idx].text_content for idx in group],
             batch_size=step,
@@ -169,12 +202,12 @@ def ingest_book_file(
         for idx, vec in zip(group, vecs, strict=True):
             vec_by_idx[idx] = vec
 
-    base_done = len(text_indices)
+    base_done = reused_count + len(text_indices)
     for offset, idx in enumerate(image_indices, start=1):
         _wait_if_paused_or_cancelled(pause_event, cancel_event)
         chunk = payload.chunks[idx]
         if progress_cb is not None:
-            progress_cb(base_done + offset, total, "page_image")
+            progress_cb(min(base_done + offset, total), total, "page_image")
         assert chunk.image_path is not None
         vec_by_idx[idx] = embedder.embed_image(
             chunk.image_path.read_bytes(),

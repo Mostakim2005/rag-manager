@@ -19,11 +19,11 @@
 * **Links:** `[SUBSYSTEM: Zero-Context-Discovery-And-Bearer-Auth]`
 * **Verified By:** `tests/test_books_rag.py :: test_cli_stats_and_fts_search_json`, `tests/test_books_rag.py :: test_thermal_profiles_and_per_call_override`
 
-### [FEATURE: Alexandria-Books-Connector] | Aliases: alexandria books, pdf connector, epub connector, pypdfium2
-> **1-Line Summary:** Extracts text chunks and prioritized PNG page renders from `E:\Books` PDFs (`pypdfium2` + Pillow) and EPUBs (`zipfile` + BeautifulSoup) incrementally by SHA-256 content hash.
-* **User Intention:** Index textbooks cleanly without duplicating files or re-embedding unchanged books.
+### [FEATURE: Alexandria-Books-Connector] | Aliases: alexandria books, pdf connector, epub connector, pypdfium2, epub figures, diagram detection
+> **1-Line Summary:** Extracts text chunks, deduplicated EPUB chapter figures (`imgs` + surrounding captions), and 4-gate false-positive-filtered PDF visual renders from `E:\Books` incrementally by SHA-256 content hash, with optional `backfill_images` vector reuse.
+* **User Intention:** Capture every genuine circuit diagram, equation graphic, chart, table, and scan across both PDFs and EPUBs while ignoring repeating borders, blank pages, and decorative publisher icons—and never re-embedding unchanged text during image upgrades.
 * **Links:** `[FLOW: Multimodal-Ingest-And-Xref-Sync]`, `[TRAP: Canonical-Owner-No-Silent-Clobber]`
-* **Verified By:** `tests/test_books_rag.py :: test_parse_filename_and_chunking`, `tests/test_books_rag.py :: test_ingest_pdf_renders_page_image`
+* **Verified By:** `tests/test_books_rag.py :: test_parse_filename_and_chunking`, `tests/test_books_rag.py :: test_ingest_pdf_renders_page_image`, `tests/test_webui_catalog_jobs.py :: test_epub_figure_extraction_dedup_and_backfill_reuses_text_vectors`, `tests/test_webui_catalog_jobs.py :: test_pdf_repeating_border_false_positive_filter`
 
 ### [FEATURE: Loopback-REST-And-MCP-Server] | Aliases: port 27130, mcp server, bearer auth, ecosystem-secrets, fastAPI
 > **1-Line Summary:** Serves authenticated loopback HTTP REST (`/health`, `/v1/stats`, `/v1/catalog`, `/v1/jobs/*`, `/v1/search`, `/v1/ingest/book`, `/v1/ingest/event`, `/v1/xref/{xref_id}`, `/v1/system/power-plan`) and Streamable `/mcp` on `127.0.0.1:27130` with Host checks and Origin enforcement.
@@ -31,11 +31,11 @@
 * **Links:** `[SUBSYSTEM: Zero-Context-Discovery-And-Bearer-Auth]`, `[TRAP: Loopback-Binding-And-Origin-Guard]`, `[TRAP: SQLite-WAL-Single-Writer-Only]`
 * **Verified By:** `tests/test_server_mcp.py :: test_server_auth_origin_host_and_rest_flow`, `tests/test_server_mcp.py :: test_mcp_streamable_http_tools_list_and_call`
 
-### [FEATURE: Loopback-Web-UI-And-Job-Queue] | Aliases: web gui, web ui, book catalog, job queue, power plan, diagram preview, electron-ready
-> **1-Line Summary:** Zero-build FastAPI Vanilla HTML/CSS/JS control center at `http://127.0.0.1:27130/` featuring Alexandria book status filters (`embedded`/`not_embedded`/`modified`), Pause/Resume/Cancel sequential embed queue (`cool`/`balanced`), hybrid search with PNG diagram lightbox, Windows power plan switcher, and one-click Obsidian Reading Hub export.
-* **User Intention:** Pick textbooks visually, throttle thermals dynamically without shell commands, preview circuit/textbook diagram hits, and keep future Electron packaging clean with zero separate frontend build toolchain.
+### [FEATURE: Loopback-Web-UI-And-Job-Queue] | Aliases: web gui, web ui, book catalog, book covers, sse stream, job queue, power plan, diagram preview, electron-ready
+> **1-Line Summary:** Zero-build FastAPI Vanilla HTML/CSS/JS control center at `http://127.0.0.1:27130/` featuring Light/Dark switching, `Database Manager`-linked book covers + lazy `E:\Books\catalogs\covers` PDF thumbnails, scrollable sequential Pause/Resume/Cancel embed queue (`~0.5 s` SSE push while active, idle/hidden pause), `0 = all` visual capture presets, hybrid search with diagram lightbox, power plan switcher, and Obsidian Reading Hub export.
+* **User Intention:** Browse textbooks with covers, follow real-time chunk progress without wasting idle CPU, inspect extracted diagrams across PDFs and EPUBs, and toggle thermals cleanly from any browser tab.
 * **Links:** `[SUBSYSTEM: Loopback-Web-UI-And-Queue]`, `[DECISION: Zero-Build-FastAPI-Web-UI-For-Future-Electron]`, `[DECISION: Reuse-SQLite-Joined-With-Alexandria-Catalog]`, `[TRAP: Loopback-Binding-And-Origin-Guard]`
-* **Verified By:** `tests/test_webui_catalog_jobs.py :: test_catalog_join_tracks_embedded_unembedded_and_modified`, `tests/test_webui_catalog_jobs.py :: test_job_manager_enqueues_and_completes_sequentially`, `tests/test_webui_catalog_jobs.py :: test_webui_routes_ui_token_and_page_image_assets`, `tests/test_webui_catalog_jobs.py :: test_pipeline_honors_inter_batch_delay`
+* **Verified By:** `tests/test_webui_catalog_jobs.py :: test_catalog_join_tracks_embedded_unembedded_and_modified`, `tests/test_webui_catalog_jobs.py :: test_job_manager_enqueues_and_completes_sequentially`, `tests/test_webui_catalog_jobs.py :: test_webui_routes_ui_token_and_page_image_assets`, `tests/test_webui_catalog_jobs.py :: test_book_covers_reuse_database_manager_and_lazy_pdf_cache`, `tests/test_webui_catalog_jobs.py :: test_pipeline_honors_inter_batch_delay`
 
 ### [WISHLIST: Pentagram-Cross-Reference-And-Live-Propagation] | Aliases: xref_id, canonical owner, deep links, sync propagation, pentagram
 > **1-Line Summary:** Tracks canonical ownership (`source_app`), shared `xref_id` edges, and deep links (`obsidian://`, `gaussboard://`, `mermaid-manager://`, `deeptutor://`, `anki://`) so updates in one app refresh indexes and notify dependents without silent file clobbering.

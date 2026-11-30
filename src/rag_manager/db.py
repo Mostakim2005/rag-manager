@@ -194,6 +194,37 @@ class IndexStore:
             ).fetchone()
             return str(row["content_hash"]) if row is not None else None
 
+    def get_cached_chunk_vectors(
+        self,
+        source_uri: str,
+        *,
+        content_hash: str,
+        embedding_model: str,
+    ) -> dict[tuple[str, int | None, str], list[float]]:
+        """Return stored vectors for unchanged chunks matching content_hash and model."""
+        if not self.db_path.exists():
+            return {}
+        with self.connect(read_only=True) as conn:
+            rows = conn.execute(
+                """
+                SELECT c.modality, c.page_number, c.text_content, c.embedding_blob
+                FROM chunks c
+                JOIN artifacts a ON a.artifact_id = c.artifact_id
+                WHERE a.source_uri = ? AND a.content_hash = ? AND c.embedding_model = ?
+                """,
+                (source_uri, content_hash, embedding_model),
+            ).fetchall()
+            cached: dict[tuple[str, int | None, str], list[float]] = {}
+            for row in rows:
+                vec = [float(x) for x in np.frombuffer(row["embedding_blob"], dtype=np.float32)]
+                key = (
+                    str(row["modality"]),
+                    int(row["page_number"]) if row["page_number"] is not None else None,
+                    str(row["text_content"]),
+                )
+                cached[key] = vec
+            return cached
+
     def upsert_artifact(
         self,
         artifact: ArtifactPayload,

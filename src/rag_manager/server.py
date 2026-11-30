@@ -2,18 +2,22 @@
 
 from __future__ import annotations
 
+import asyncio
 import hmac
+import json
 import mimetypes
 import os
 import secrets
+import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated, Any
 
+import anyio
 import uvicorn
 from fastapi import FastAPI, HTTPException, Query, Request, Response
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import BaseModel, Field
 
@@ -82,7 +86,12 @@ def _extract_token(request: Request) -> str:
     local_tok = request.headers.get("x-local-token", "")
     if local_tok.strip():
         return local_tok.strip()
-    if request.url.path.startswith("/v1/assets/page-image/"):
+    path = request.url.path
+    if (
+        path.startswith("/v1/assets/page-image/")
+        or path == "/v1/assets/book-cover"
+        or path == "/v1/jobs/stream"
+    ):
         return str(request.query_params.get("token", "")).strip()
     return ""
 
@@ -116,10 +125,11 @@ class SearchRequest(BaseModel):
 class IngestBookRequest(BaseModel):
     file_path: str = Field(..., min_length=1)
     render_images: RenderImageMode = "auto"
-    max_image_pages: int = Field(default=20, ge=0)
+    max_image_pages: int = Field(default=0, ge=0)
     max_pages: int | None = Field(default=None, ge=1)
     profile: str | None = None
     force: bool = False
+    backfill_images: bool = False
 
 
 class IngestEventRequest(BaseModel):
@@ -134,8 +144,9 @@ class EnqueueJobsRequest(BaseModel):
     file_paths: list[str] = Field(..., min_length=1, max_length=100)
     profile: str = "cool"
     render_images: RenderImageMode = "auto"
-    max_image_pages: int = Field(default=8, ge=0)
+    max_image_pages: int = Field(default=0, ge=0)
     force: bool = False
+    backfill_images: bool = False
 
 
 class PowerPlanRequest(BaseModel):
@@ -154,7 +165,11 @@ def create_app(
         api_token if api_token is not None else load_ecosystem_secrets().get("ragManager", "")
     )
     ui_token = secrets.token_urlsafe(32)
-    catalog_svc = BookCatalogService(svc.config.books_root, svc.store)
+    catalog_svc = BookCatalogService(
+        svc.config.books_root,
+        svc.store,
+        database_manager_dir=svc.config.database_manager_dir,
+    )
     job_manager = IngestJobManager(svc)
 
     mcp_server = create_mcp_server(svc)
@@ -304,6 +319,48 @@ def create_app(
     def get_jobs() -> dict[str, Any]:
         return job_manager.status()
 
+    @app.get("/v1/jobs/stream")
+    async def stream_jobs(request: Request) -> StreamingResponse:
+        """Push live queue progress via SSE (~0.45s while active, sleeping when idle)."""
+
+        async def event_generator() -> AsyncIterator[str]:
+            last_seq = -1
+            last_emit = 0.0
+            idle_ticks = 0
+            while not job_manager._stop_worker.is_set():
+                if await request.is_disconnected():
+                    break
+                cur_seq, snap = await anyio.to_thread.run_sync(
+                    job_manager.wait_for_update, last_seq, 1.5
+                )
+                if await request.is_disconnected() or job_manager._stop_worker.is_set():
+                    break
+                if cur_seq != last_seq:
+                    now = time.monotonic()
+                    remaining = 0.45 - (now - last_emit)
+                    if last_emit > 0 and remaining > 0:
+                        await asyncio.sleep(remaining)
+                        cur_seq = job_manager.current_seq()
+                        snap = job_manager.status()
+                    last_seq = cur_seq
+                    last_emit = time.monotonic()
+                    idle_ticks = 0
+                    yield f"data: {json.dumps(snap, separators=(',', ':'))}\n\n"
+                else:
+                    idle_ticks += 1
+                    if idle_ticks >= 6:
+                        idle_ticks = 0
+                        yield ": keepalive\n\n"
+
+        return StreamingResponse(
+            event_generator(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
     @app.post("/v1/jobs/enqueue")
     def post_enqueue_jobs(body: EnqueueJobsRequest) -> dict[str, Any]:
         try:
@@ -313,6 +370,7 @@ def create_app(
                 render_images=body.render_images,
                 max_image_pages=None if body.max_image_pages <= 0 else body.max_image_pages,
                 force=body.force,
+                backfill_images=body.backfill_images,
             )
             return {"ok": True, "enqueued": jobs, **job_manager.status()}
         except FileNotFoundError as exc:
@@ -372,6 +430,7 @@ def create_app(
                 max_pages=body.max_pages,
                 profile=body.profile,
                 force=body.force,
+                backfill_images=body.backfill_images,
             )
             return {"ok": True, "result": result.to_dict()}
         except FileNotFoundError as exc:
@@ -410,6 +469,18 @@ def create_app(
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.get("/v1/assets/book-cover")
+    def get_book_cover_asset(path: Annotated[str, Query(min_length=1)]) -> Response:
+        res = catalog_svc.get_book_cover(path)
+        if res is None:
+            raise HTTPException(status_code=404, detail="Book cover not found")
+        blob, media_type = res
+        return Response(
+            content=blob,
+            media_type=media_type,
+            headers={"Cache-Control": "private, max-age=86400"},
+        )
 
     @app.get("/v1/assets/page-image/{chunk_id}")
     def get_page_image(chunk_id: str) -> FileResponse:

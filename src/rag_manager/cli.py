@@ -135,8 +135,8 @@ def ingest_book(
     ] = "auto",
     max_image_pages: Annotated[
         int,
-        typer.Option("--max-image-pages", help="Max PDF page images in auto mode (0 = unlimited)."),
-    ] = 20,
+        typer.Option("--max-image-pages", help="Max images/pages per book (0 = unlimited)."),
+    ] = 0,
     max_pages: Annotated[
         int | None,
         typer.Option("--max-pages", help="Optional cap on PDF pages to process."),

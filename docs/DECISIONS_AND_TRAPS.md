@@ -76,12 +76,13 @@ flowchart LR
   * `src/rag_manager/webui/static/index.html :: power-plan-select`
   * `src/rag_manager/webui/static/app.js :: apiFetch`
 
-### [DECISION: Reuse-SQLite-Joined-With-Alexandria-Catalog] | Aliases: Delta 1, catalog_index.json, book status tracker
-> **1-Line Summary:** Derive embedded, not-embedded, and modified book status dynamically by joining `E:\Books\catalogs\catalog_index.json` against the existing SQLite `artifacts` table instead of maintaining a second tracking database.
-* **Decision Maker:** `[DECIDED BY: HUMAN (Delta 1)]`
-* **Original User Intention:** Guarantee zero state drift between `RAG Manager`'s real index and the browser UI book list.
+### [DECISION: Reuse-SQLite-Joined-With-Alexandria-Catalog] | Aliases: Delta 1, Charlie 1, catalog_index.json, Database Manager, book covers, book status tracker
+> **1-Line Summary:** Derive embedded status and book covers dynamically by joining `E:\Books\catalogs\catalog_index.json`, `Database Manager`'s `local_library.json`, shared `E:\Books\catalogs\covers\` PDF thumbnails, and existing SQLite `artifacts` with zero second tracking database.
+* **Decision Maker:** `[DECIDED BY: HUMAN (Delta 1 & Charlie 1)]`
+* **Original User Intention:** Guarantee zero stale catalog drift across `RAG Manager`, `Database Manager`, and `E:\Books` while displaying real book cover thumbnails cleanly.
 * **Code Anchors (Grep Targets):**
   * `src/rag_manager/catalog.py :: BookCatalogService`
+  * `src/rag_manager/catalog.py :: get_book_cover`
   * `src/rag_manager/db.py :: get_indexed_books_by_path`
 
 ---

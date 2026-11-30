@@ -61,7 +61,7 @@ def create_mcp_server(service: RagService) -> MCPServer:
     def rag_ingest_book(
         file_path: str,
         render_images: RenderImageMode = "auto",
-        max_image_pages: int = 20,
+        max_image_pages: int = 0,
         profile: str | None = None,
         force: bool = False,
     ) -> dict[str, Any]:

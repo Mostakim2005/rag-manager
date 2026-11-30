@@ -135,6 +135,7 @@ class RagConfig:
     embed_image_delay_ms: int = 750
     books_root: Path | None = None
     obsidian_vault_path: Path | None = None
+    database_manager_dir: Path | None = None
     registry: dict[str, Any] = field(default_factory=dict)
 
     @classmethod
@@ -171,6 +172,11 @@ class RagConfig:
         obs_raw = obs_cfg.get("vaultPath") if isinstance(obs_cfg, dict) else None
         obsidian_vault_path = Path(str(obs_raw)) if obs_raw else None
 
+        dm_env = os.environ.get("RAG_MANAGER_DB_MANAGER_DIR")
+        dm_cfg = apps.get("databaseManager", {}) if isinstance(apps, dict) else {}
+        dm_raw = dm_env or (dm_cfg.get("repo") if isinstance(dm_cfg, dict) else None)
+        database_manager_dir = Path(str(dm_raw)) if dm_raw else None
+
         profile = get_thermal_profile(os.environ.get("RAG_MANAGER_THERMAL_PROFILE", "cool"))
         num_thread = max(
             1, int(os.environ.get("RAG_MANAGER_OLLAMA_NUM_THREAD", str(profile.num_thread)))
@@ -198,5 +204,6 @@ class RagConfig:
             embed_image_delay_ms=image_delay_ms,
             books_root=books_root,
             obsidian_vault_path=obsidian_vault_path,
+            database_manager_dir=database_manager_dir,
             registry=registry,
         )

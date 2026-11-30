@@ -95,6 +95,7 @@ class IngestJob:
     render_images: RenderImageMode
     max_image_pages: int | None
     force: bool
+    backfill_images: bool = False
     status: str = "queued"
     current_chunk: int = 0
     total_chunks: int = 0
@@ -133,6 +134,8 @@ class IngestJobManager:
     def __init__(self, service: RagService) -> None:
         self.service = service
         self._lock = threading.RLock()
+        self._cond = threading.Condition(self._lock)
+        self._seq: int = 0
         self._queue: deque[IngestJob] = deque()
         self._jobs: dict[str, IngestJob] = {}
         self._history: deque[IngestJob] = deque(maxlen=40)
@@ -142,6 +145,26 @@ class IngestJobManager:
         self._wake_event = threading.Event()
         self._stop_worker = threading.Event()
         self._worker: threading.Thread | None = None
+
+    def _notify_listeners(self) -> None:
+        with self._lock:
+            self._seq += 1
+            self._cond.notify_all()
+
+    def current_seq(self) -> int:
+        """Return monotonically increasing state sequence number for live SSE updates."""
+        with self._lock:
+            return self._seq
+
+    def wait_for_update(self, last_seq: int, timeout: float = 15.0) -> tuple[int, dict[str, Any]]:
+        """Block until job state changes beyond last_seq or timeout expires."""
+        with self._lock:
+            if self._seq == last_seq and not self._stop_worker.is_set():
+                self._cond.wait_for(
+                    lambda: self._seq != last_seq or self._stop_worker.is_set(),
+                    timeout=timeout,
+                )
+            return self._seq, self.status()
 
     def start(self) -> None:
         """Start the background queue worker thread."""
@@ -156,10 +179,13 @@ class IngestJobManager:
 
     def stop(self) -> None:
         """Signal worker shutdown and cancel any active job."""
-        self._stop_worker.set()
-        self._cancel_event.set()
-        self._pause_event.clear()
-        self._wake_event.set()
+        with self._lock:
+            self._stop_worker.set()
+            self._cancel_event.set()
+            self._pause_event.clear()
+            self._wake_event.set()
+            self._seq += 1
+            self._cond.notify_all()
         if self._worker is not None and self._worker.is_alive():
             self._worker.join(timeout=2.0)
 
@@ -169,8 +195,9 @@ class IngestJobManager:
         *,
         profile: str = "cool",
         render_images: RenderImageMode = "auto",
-        max_image_pages: int | None = 8,
+        max_image_pages: int | None = None,
         force: bool = False,
+        backfill_images: bool = False,
     ) -> list[dict[str, Any]]:
         """Validate and append one or more books onto the sequential embedding queue."""
         prof = get_thermal_profile(profile)
@@ -189,11 +216,13 @@ class IngestJobManager:
                     render_images=render_images,
                     max_image_pages=max_image_pages,
                     force=force,
+                    backfill_images=backfill_images,
                 )
                 self._queue.append(job)
                 self._jobs[job.job_id] = job
                 created.append(job.to_dict())
             self._wake_event.set()
+            self._notify_listeners()
         return created
 
     def pause(self) -> dict[str, Any]:
@@ -202,6 +231,7 @@ class IngestJobManager:
             self._pause_event.set()
             if self._active is not None and self._active.status == "running":
                 self._active.status = "paused"
+            self._notify_listeners()
             return self.status()
 
     def resume(self) -> dict[str, Any]:
@@ -211,6 +241,7 @@ class IngestJobManager:
             if self._active is not None and self._active.status == "paused":
                 self._active.status = "running"
             self._wake_event.set()
+            self._notify_listeners()
             return self.status()
 
     def cancel_current(self) -> dict[str, Any]:
@@ -219,6 +250,7 @@ class IngestJobManager:
             if self._active is not None:
                 self._cancel_event.set()
                 self._pause_event.clear()
+            self._notify_listeners()
             return self.status()
 
     def clear_queue(self) -> dict[str, Any]:
@@ -228,6 +260,7 @@ class IngestJobManager:
                 item = self._queue.popleft()
                 item.status = "cancelled"
                 self._history.appendleft(item)
+            self._notify_listeners()
             return self.status()
 
     def status(self) -> dict[str, Any]:
@@ -254,6 +287,7 @@ class IngestJobManager:
                     self._cancel_event.clear()
                     job.status = "running"
                     job.started_at = time.perf_counter()
+                    self._notify_listeners()
 
             if job is None:
                 self._wake_event.wait(timeout=0.5)
@@ -280,6 +314,7 @@ class IngestJobManager:
                     job.status = "paused"
                 elif not self._pause_event.is_set() and job.status == "paused":
                     job.status = "running"
+                self._notify_listeners()
 
         try:
             with self.service._write_lock:
@@ -292,6 +327,7 @@ class IngestJobManager:
                     max_image_pages=job.max_image_pages,
                     profile=job.profile,
                     force=job.force,
+                    backfill_images=job.backfill_images,
                     progress_cb=on_progress,
                     pause_event=self._pause_event,
                     cancel_event=self._cancel_event,
@@ -318,3 +354,4 @@ class IngestJobManager:
                 self._history.appendleft(job)
                 self._active = None
                 self._cancel_event.clear()
+                self._notify_listeners()
