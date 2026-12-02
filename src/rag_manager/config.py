@@ -135,7 +135,45 @@ class RagConfig:
     obsidian_vault_path: Path | None = None
     database_manager_dir: Path | None = None
     anki_connect_url: str = "http://127.0.0.1:8765"
+    server_manager_url: str = "http://127.0.0.1:8790"
+    llm_provider: Literal["openai", "gemini"] = "openai"
+    llm_base_url: str = "http://127.0.0.1:8317/v1"
+    llm_model: str = "gemini-3-flash"
+    llm_raptor_model: str = ""
+    llm_ontology_model: str = ""
+    llm_api_key: str = ""
+    llm_timeout_seconds: float = 60.0
+    llm_max_chars_per_chunk: int = 4000
+    reranker_enabled: bool = False
+    reranker_mode: Literal["http", "local_lexical"] = "local_lexical"
+    reranker_url: str = ""
+    reranker_model: str = "BAAI/bge-reranker-v2-m3"
+    reranker_api_key: str = ""
+    reranker_top_n: int = 40
     registry: dict[str, Any] = field(default_factory=dict)
+
+    def llm_status(self) -> dict[str, Any]:
+        """Describe the cloud LLM endpoint without ever exposing its API key."""
+        return {
+            "provider": self.llm_provider,
+            "base_url": self.llm_base_url,
+            "model": self.llm_model,
+            "raptor_model": self.llm_raptor_model or self.llm_model,
+            "ontology_model": self.llm_ontology_model or self.llm_model,
+            "api_key_present": bool(self.llm_api_key),
+            "local_ollama_llm": False,
+        }
+
+    def reranker_status(self) -> dict[str, Any]:
+        """Describe the Stage 2 reranker configuration without exposing any API key."""
+        return {
+            "enabled": self.reranker_enabled,
+            "mode": self.reranker_mode,
+            "url": self.reranker_url,
+            "model": self.reranker_model,
+            "api_key_present": bool(self.reranker_api_key),
+            "top_n": self.reranker_top_n,
+        }
 
     @classmethod
     def from_environment(cls, project_root: Path | None = None) -> RagConfig:
@@ -182,6 +220,62 @@ class RagConfig:
             str(anki_cfg.get("url", "http://127.0.0.1:8765")),
         ).rstrip("/")
 
+        sm_cfg = services.get("serverManager", {}) if isinstance(services, dict) else {}
+        server_manager_url = os.environ.get(
+            "RAG_MANAGER_SERVER_MANAGER_URL",
+            str(sm_cfg.get("url", "http://127.0.0.1:8790")),
+        ).rstrip("/")
+
+        cli_cfg = services.get("cliProxyApi", {}) if isinstance(services, dict) else {}
+        llm_base_url = os.environ.get(
+            "RAG_MANAGER_LLM_BASE_URL",
+            str(cli_cfg.get("openaiBase", "http://127.0.0.1:8317/v1")),
+        ).rstrip("/")
+        provider_raw = os.environ.get("RAG_MANAGER_LLM_PROVIDER", "openai").strip().lower()
+        llm_provider: Literal["openai", "gemini"] = (
+            "gemini" if provider_raw == "gemini" else "openai"
+        )
+        llm_model = os.environ.get("RAG_MANAGER_LLM_MODEL", "gemini-3-flash")
+        llm_raptor_model = os.environ.get("RAG_MANAGER_RAPTOR_MODEL", "").strip()
+        llm_ontology_model = os.environ.get("RAG_MANAGER_ONTOLOGY_MODEL", "").strip()
+        secret_tokens = load_ecosystem_secrets()
+        llm_api_key = (
+            os.environ.get("RAG_MANAGER_LLM_API_KEY")
+            or os.environ.get("GEMINI_API_KEY")
+            or secret_tokens.get("cliProxyApi")
+            or secret_tokens.get("gemini")
+            or ""
+        )
+        try:
+            llm_timeout = float(os.environ.get("RAG_MANAGER_LLM_TIMEOUT", "60"))
+        except ValueError:
+            llm_timeout = 60.0
+        try:
+            llm_max_chars = max(500, int(os.environ.get("RAG_MANAGER_LLM_MAX_CHARS", "4000")))
+        except ValueError:
+            llm_max_chars = 4000
+
+        reranker_enabled = os.environ.get("RAG_MANAGER_RERANKER_ENABLED", "").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+        }
+        reranker_mode_raw = (
+            os.environ.get("RAG_MANAGER_RERANKER_MODE", "local_lexical").strip().lower()
+        )
+        reranker_mode: Literal["http", "local_lexical"] = (
+            "http" if reranker_mode_raw == "http" else "local_lexical"
+        )
+        reranker_url = os.environ.get("RAG_MANAGER_RERANKER_URL", "").strip().rstrip("/")
+        reranker_model = os.environ.get(
+            "RAG_MANAGER_RERANKER_MODEL", "BAAI/bge-reranker-v2-m3"
+        ).strip()
+        reranker_api_key = os.environ.get("RAG_MANAGER_RERANKER_API_KEY", "").strip()
+        try:
+            reranker_top_n = max(5, int(os.environ.get("RAG_MANAGER_RERANKER_TOP_N", "40")))
+        except ValueError:
+            reranker_top_n = 40
+
         profile = get_thermal_profile(os.environ.get("RAG_MANAGER_THERMAL_PROFILE", "cool"))
         num_thread = max(
             1, int(os.environ.get("RAG_MANAGER_OLLAMA_NUM_THREAD", str(profile.num_thread)))
@@ -211,5 +305,20 @@ class RagConfig:
             obsidian_vault_path=obsidian_vault_path,
             database_manager_dir=database_manager_dir,
             anki_connect_url=anki_connect_url,
+            server_manager_url=server_manager_url,
+            llm_provider=llm_provider,
+            llm_base_url=llm_base_url,
+            llm_model=llm_model,
+            llm_raptor_model=llm_raptor_model,
+            llm_ontology_model=llm_ontology_model,
+            llm_api_key=llm_api_key,
+            llm_timeout_seconds=llm_timeout,
+            llm_max_chars_per_chunk=llm_max_chars,
+            reranker_enabled=reranker_enabled,
+            reranker_mode=reranker_mode,
+            reranker_url=reranker_url,
+            reranker_model=reranker_model,
+            reranker_api_key=reranker_api_key,
+            reranker_top_n=reranker_top_n,
             registry=registry,
         )

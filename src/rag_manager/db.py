@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import threading
 import uuid
+from collections.abc import Collection
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -64,6 +66,73 @@ CREATE TABLE IF NOT EXISTS xref_edges (
     relation TEXT NOT NULL,
     source_app TEXT NOT NULL,
     PRIMARY KEY (from_xref_id, to_xref_id, relation)
+);
+
+-- LightRAG-style concept layer (Tier 3). Artifact-level links stay in xref_edges.
+CREATE TABLE IF NOT EXISTS concepts (
+    concept_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    type TEXT NOT NULL,
+    summary TEXT NOT NULL DEFAULT '',
+    embedding_blob BLOB
+);
+
+CREATE INDEX IF NOT EXISTS idx_concepts_name ON concepts(name);
+
+CREATE TABLE IF NOT EXISTS concept_edges (
+    from_concept_id TEXT NOT NULL REFERENCES concepts(concept_id) ON DELETE CASCADE,
+    to_concept_id TEXT NOT NULL REFERENCES concepts(concept_id) ON DELETE CASCADE,
+    relation TEXT NOT NULL,
+    weight REAL NOT NULL DEFAULT 1.0,
+    source_chunk_id TEXT,
+    PRIMARY KEY (from_concept_id, to_concept_id, relation)
+);
+
+CREATE INDEX IF NOT EXISTS idx_concept_edges_from ON concept_edges(from_concept_id);
+CREATE INDEX IF NOT EXISTS idx_concept_edges_to ON concept_edges(to_concept_id);
+
+CREATE TABLE IF NOT EXISTS concept_mentions (
+    concept_id TEXT NOT NULL REFERENCES concepts(concept_id) ON DELETE CASCADE,
+    chunk_id TEXT NOT NULL REFERENCES chunks(chunk_id) ON DELETE CASCADE,
+    artifact_id TEXT NOT NULL REFERENCES artifacts(artifact_id) ON DELETE CASCADE,
+    xref_id TEXT NOT NULL,
+    PRIMARY KEY (concept_id, chunk_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_concept_mentions_chunk ON concept_mentions(chunk_id);
+CREATE INDEX IF NOT EXISTS idx_concept_mentions_artifact ON concept_mentions(artifact_id);
+CREATE INDEX IF NOT EXISTS idx_concept_mentions_xref ON concept_mentions(xref_id);
+
+-- Resumability ledger: a chunk is re-extracted only when its SHA-256 changes.
+CREATE TABLE IF NOT EXISTS concept_extraction_state (
+    chunk_id TEXT NOT NULL REFERENCES chunks(chunk_id) ON DELETE CASCADE,
+    content_hash TEXT NOT NULL,
+    pass_name TEXT NOT NULL,
+    extracted_at TEXT NOT NULL,
+    PRIMARY KEY (chunk_id, pass_name)
+);
+
+-- Optional RAPTOR bottom-up tree: Section -> Chapter -> Concept summaries.
+CREATE TABLE IF NOT EXISTS summary_nodes (
+    summary_id TEXT PRIMARY KEY,
+    artifact_id TEXT NOT NULL REFERENCES artifacts(artifact_id) ON DELETE CASCADE,
+    level INTEGER NOT NULL,
+    parent_id TEXT REFERENCES summary_nodes(summary_id) ON DELETE CASCADE,
+    title TEXT NOT NULL,
+    summary_text TEXT NOT NULL,
+    embedding_blob BLOB
+);
+
+CREATE INDEX IF NOT EXISTS idx_summary_nodes_artifact ON summary_nodes(artifact_id, level);
+CREATE INDEX IF NOT EXISTS idx_summary_nodes_parent ON summary_nodes(parent_id);
+
+-- Resumability ledger for Summary-First ontology passes over summary_nodes.
+CREATE TABLE IF NOT EXISTS summary_extraction_state (
+    summary_id TEXT NOT NULL REFERENCES summary_nodes(summary_id) ON DELETE CASCADE,
+    content_hash TEXT NOT NULL,
+    pass_name TEXT NOT NULL,
+    extracted_at TEXT NOT NULL,
+    PRIMARY KEY (summary_id, pass_name)
 );
 """
 
@@ -125,6 +194,12 @@ class SearchHit:
             "page_number": self.page_number,
             "chapter": self.chapter,
             "text_content": self.text_content,
+            # Consumer aliases: DeepTutor's RagManagerPipeline reads text/source/uri/score.
+            "text": self.text_content,
+            "content": self.text_content,
+            "source": self.title,
+            "uri": self.source_uri,
+            "score": round(self.rrf_score, 6),
             "image_path": self.image_path,
             "rrf_score": round(self.rrf_score, 6),
             "fts_rank": self.fts_rank,
@@ -133,6 +208,94 @@ class SearchHit:
                 round(self.cosine_similarity, 6) if self.cosine_similarity is not None else None
             ),
         }
+
+
+@dataclass(frozen=True, slots=True)
+class GraphChunk:
+    """An already-embedded text chunk fed to the concept extractor (never re-reads source files)."""
+
+    chunk_id: str
+    artifact_id: str
+    xref_id: str
+    title: str
+    chapter: str | None
+    text_content: str
+    content_hash: str
+    embedding: list[float] | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ConceptRecord:
+    """Write payload for one concept row."""
+
+    concept_id: str
+    name: str
+    type: str
+    summary: str = ""
+    embedding_blob: bytes | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ConceptEdgeRecord:
+    """Write payload for one directed concept relation."""
+
+    from_concept_id: str
+    to_concept_id: str
+    relation: str
+    weight: float = 1.0
+    source_chunk_id: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ConceptMentionRecord:
+    """Write payload grounding a concept in a chunk, artifact, and xref_id."""
+
+    concept_id: str
+    chunk_id: str
+    artifact_id: str
+    xref_id: str
+
+
+@dataclass(frozen=True, slots=True)
+class ExtractionStateRecord:
+    """Resumability marker: chunk_id + SHA-256 already handled by one pass."""
+
+    chunk_id: str
+    content_hash: str
+    pass_name: str
+
+
+@dataclass(frozen=True, slots=True)
+class SummaryNodeRecord:
+    """RAPTOR summary node with an optional embeddinggemma-2 vector."""
+
+    summary_id: str
+    artifact_id: str
+    level: int
+    title: str
+    summary_text: str
+    parent_id: str | None = None
+    embedding_blob: bytes | None = None
+
+
+@dataclass(slots=True)
+class GraphContext:
+    """Concept seeds, expanded neighborhood, and grounded evidence chunk ids."""
+
+    concepts: list[dict[str, Any]]
+    edges: list[dict[str, Any]]
+    chunk_ids: list[str]
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize graph context into a JSON-safe dictionary."""
+        return {
+            "concepts": self.concepts,
+            "edges": self.edges,
+            "chunk_ids": self.chunk_ids,
+        }
+
+    def __bool__(self) -> bool:
+        return bool(self.concepts or self.chunk_ids)
 
 
 class IndexStore:
@@ -182,6 +345,25 @@ class IndexStore:
         """Create tables and FTS5 index if not already present."""
         with self.connect(read_only=False) as conn:
             conn.executescript(_SCHEMA_SQL)
+
+    @staticmethod
+    def _has_table(conn: sqlite3.Connection, name: str) -> bool:
+        row = conn.execute(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name = ?", (name,)
+        ).fetchone()
+        return int(row[0]) > 0
+
+    @staticmethod
+    def _graph_tables_ready(conn: sqlite3.Connection) -> bool:
+        """Tolerate pre-upgrade databases that predate the concept graph tables."""
+        return IndexStore._has_table(conn, "concepts")
+
+    @staticmethod
+    def _prune_orphan_concepts(conn: sqlite3.Connection) -> None:
+        """Remove concepts (and their edges) left with no surviving chunk mention."""
+        conn.execute(
+            "DELETE FROM concepts WHERE concept_id NOT IN (SELECT concept_id FROM concept_mentions)"
+        )
 
     def get_artifact_hash(self, source_uri: str) -> str | None:
         """Return stored SHA-256 hash for source_uri, or None if not indexed."""
@@ -248,6 +430,8 @@ class IndexStore:
 
             conn.execute("DELETE FROM chunks_fts WHERE artifact_id = ?", (artifact_id,))
             conn.execute("DELETE FROM chunks WHERE artifact_id = ?", (artifact_id,))
+            conn.execute("DELETE FROM summary_nodes WHERE artifact_id = ?", (artifact_id,))
+            self._prune_orphan_concepts(conn)
             conn.execute(
                 """
                 INSERT INTO artifacts (
@@ -332,15 +516,26 @@ class IndexStore:
         title_filter: str | None = None,
         modality: str | None = None,
         rrf_k: int = 60,
+        chunk_id_filter: Collection[str] | None = None,
+        include_fts: bool = True,
+        include_vector: bool = True,
     ) -> list[SearchHit]:
-        """Rank chunks using SQLite FTS5 BM25 + vector cosine similarity via RRF."""
+        """Rank chunks using SQLite FTS5 BM25 + vector cosine similarity via RRF.
+
+        ``chunk_id_filter`` restricts candidates to concept-grounded chunks (graph mode);
+        ``include_fts``/``include_vector`` select keyword/semantic-only modes.
+        """
         if not self.db_path.exists():
             return []
+        if chunk_id_filter is not None and not chunk_id_filter:
+            return []
+
+        allowed_ids = set(chunk_id_filter) if chunk_id_filter is not None else None
 
         with self.connect(read_only=True) as conn:
             fts_ranks: dict[str, int] = {}
             fts_query = _sanitize_fts_query(query_text)
-            if fts_query:
+            if fts_query and include_fts:
                 sql_fts = """
                     SELECT f.chunk_id
                     FROM chunks_fts f
@@ -355,6 +550,9 @@ class IndexStore:
                 if modality:
                     sql_fts += " AND c.modality = ?"
                     params_fts.append(modality)
+                if allowed_ids is not None:
+                    sql_fts += f" AND c.chunk_id IN ({','.join('?' for _ in allowed_ids)})"
+                    params_fts.extend(sorted(allowed_ids))
                 sql_fts += " ORDER BY bm25(chunks_fts) LIMIT ?"
                 params_fts.append(max(top_k * 8, 40))
                 for rank_idx, row in enumerate(conn.execute(sql_fts, params_fts), start=1):
@@ -362,7 +560,7 @@ class IndexStore:
 
             vec_ranks: dict[str, int] = {}
             cosine_scores: dict[str, float] = {}
-            if query_embedding is not None and len(query_embedding) > 0:
+            if query_embedding is not None and len(query_embedding) > 0 and include_vector:
                 q_vec = _normalize_vector(query_embedding)
                 q_dim = int(q_vec.shape[0])
                 cached = self._get_or_load_vector_matrix(conn, q_dim)
@@ -374,6 +572,8 @@ class IndexStore:
                         mask &= np.array([needle in t for t in titles_lower], dtype=bool)
                     if modality:
                         mask &= np.array([m == modality for m in modalities], dtype=bool)
+                    if allowed_ids is not None:
+                        mask &= np.array([cid in allowed_ids for cid in chunk_ids], dtype=bool)
 
                     if bool(np.any(mask)):
                         active_idx = np.flatnonzero(mask)
@@ -457,6 +657,7 @@ class IndexStore:
                 "chunks": 0,
                 "modalities": {},
                 "books": [],
+                "graph": self.graph_stats(),
             }
         with self.connect(read_only=True) as conn:
             art_count = int(conn.execute("SELECT COUNT(*) FROM artifacts").fetchone()[0])
@@ -493,6 +694,7 @@ class IndexStore:
                     }
                     for r in book_rows
                 ],
+                "graph": self.graph_stats(),
             }
 
     def delete_artifact_by_source(
@@ -505,6 +707,7 @@ class IndexStore:
         if not self.db_path.exists():
             return False
         with self.connect(read_only=False) as conn:
+            conn.executescript(_SCHEMA_SQL)
             if file_path is not None:
                 row = conn.execute(
                     """
@@ -524,6 +727,7 @@ class IndexStore:
             conn.execute("DELETE FROM chunks_fts WHERE artifact_id = ?", (artifact_id,))
             conn.execute("DELETE FROM chunks WHERE artifact_id = ?", (artifact_id,))
             conn.execute("DELETE FROM artifacts WHERE artifact_id = ?", (artifact_id,))
+            self._prune_orphan_concepts(conn)
             conn.commit()
         self.invalidate_vector_cache()
         return True
@@ -692,3 +896,679 @@ class IndexStore:
                     for e in edge_rows
                 ],
             }
+
+    # ---- LightRAG-style concept graph -------------------------------------------------
+
+    def iter_graph_chunks(
+        self,
+        *,
+        title: str | None = None,
+        xref_id: str | None = None,
+        artifact_id: str | None = None,
+        limit: int | None = None,
+        include_embeddings: bool = False,
+    ) -> list[GraphChunk]:
+        """Return already-embedded text chunks; no source file is ever opened here."""
+        if not self.db_path.exists():
+            return []
+        vector_col = ", c.embedding_blob" if include_embeddings else ""
+        sql = f"""
+            SELECT c.chunk_id, c.artifact_id, a.xref_id, a.title, c.chapter,
+                   c.text_content, a.content_hash{vector_col}
+            FROM chunks c
+            JOIN artifacts a ON a.artifact_id = c.artifact_id
+            WHERE c.modality = 'text'
+        """
+        params: list[Any] = []
+        if title:
+            sql += " AND LOWER(a.title) LIKE ?"
+            params.append(f"%{title.lower()}%")
+        if xref_id:
+            sql += " AND a.xref_id = ?"
+            params.append(xref_id)
+        if artifact_id:
+            sql += " AND c.artifact_id = ?"
+            params.append(artifact_id)
+        sql += " ORDER BY c.artifact_id, c.chunk_index"
+        if limit is not None and limit > 0:
+            sql += " LIMIT ?"
+            params.append(limit)
+        with self.connect(read_only=True) as conn:
+            return [
+                GraphChunk(
+                    chunk_id=str(r["chunk_id"]),
+                    artifact_id=str(r["artifact_id"]),
+                    xref_id=str(r["xref_id"]),
+                    title=str(r["title"]),
+                    chapter=str(r["chapter"]) if r["chapter"] else None,
+                    text_content=str(r["text_content"]),
+                    content_hash=str(r["content_hash"]),
+                    embedding=(
+                        [float(x) for x in np.frombuffer(r["embedding_blob"], dtype=np.float32)]
+                        if include_embeddings and r["embedding_blob"]
+                        else None
+                    ),
+                )
+                for r in conn.execute(sql, params)
+            ]
+
+    def get_extracted_hashes(self, pass_name: str) -> dict[str, str]:
+        """Return chunk_id -> content_hash already handled by one extraction pass."""
+        if not self.db_path.exists():
+            return {}
+        with self.connect(read_only=True) as conn:
+            if not self._graph_tables_ready(conn):
+                return {}
+            return {
+                str(r["chunk_id"]): str(r["content_hash"])
+                for r in conn.execute(
+                    "SELECT chunk_id, content_hash FROM concept_extraction_state "
+                    "WHERE pass_name = ?",
+                    (pass_name,),
+                )
+            }
+
+    def apply_graph_extraction(
+        self,
+        concepts: Collection[ConceptRecord],
+        edges: Collection[ConceptEdgeRecord],
+        mentions: Collection[ConceptMentionRecord],
+        states: Collection[ExtractionStateRecord],
+    ) -> None:
+        """Commit one batch of concepts/edges/mentions/state rows in a single WAL transaction."""
+        now = datetime.now(UTC).isoformat()
+        with self.connect(read_only=False) as conn:
+            conn.executescript(_SCHEMA_SQL)
+            if concepts:
+                conn.executemany(
+                    """
+                    INSERT INTO concepts (concept_id, name, type, summary, embedding_blob)
+                    VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(concept_id) DO UPDATE SET
+                        name = excluded.name,
+                        type = excluded.type,
+                        summary = CASE
+                            WHEN concepts.summary = '' THEN excluded.summary
+                            ELSE concepts.summary
+                        END,
+                        embedding_blob = COALESCE(concepts.embedding_blob, excluded.embedding_blob)
+                    """,
+                    [(c.concept_id, c.name, c.type, c.summary, c.embedding_blob) for c in concepts],
+                )
+            if edges:
+                conn.executemany(
+                    """
+                    INSERT INTO concept_edges
+                        (from_concept_id, to_concept_id, relation, weight, source_chunk_id)
+                    VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(from_concept_id, to_concept_id, relation) DO UPDATE SET
+                        weight = excluded.weight,
+                        source_chunk_id = COALESCE(concept_edges.source_chunk_id,
+                                                  excluded.source_chunk_id)
+                    """,
+                    [
+                        (
+                            e.from_concept_id,
+                            e.to_concept_id,
+                            e.relation,
+                            e.weight,
+                            e.source_chunk_id,
+                        )
+                        for e in edges
+                    ],
+                )
+            if mentions:
+                conn.executemany(
+                    """
+                    INSERT INTO concept_mentions (concept_id, chunk_id, artifact_id, xref_id)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(concept_id, chunk_id) DO UPDATE SET
+                        artifact_id = excluded.artifact_id,
+                        xref_id = excluded.xref_id
+                    """,
+                    [(m.concept_id, m.chunk_id, m.artifact_id, m.xref_id) for m in mentions],
+                )
+            if states:
+                conn.executemany(
+                    """
+                    INSERT INTO concept_extraction_state
+                        (chunk_id, content_hash, pass_name, extracted_at)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(chunk_id, pass_name) DO UPDATE SET
+                        content_hash = excluded.content_hash,
+                        extracted_at = excluded.extracted_at
+                    """,
+                    [(s.chunk_id, s.content_hash, s.pass_name, now) for s in states],
+                )
+            conn.commit()
+
+    def graph_context(
+        self,
+        query_text: str,
+        *,
+        max_concepts: int = 40,
+        max_hops: int = 2,
+        max_chunks: int = 200,
+    ) -> GraphContext:
+        """Match query concepts, expand a bounded neighborhood, and return grounded chunks."""
+        empty = GraphContext(concepts=[], edges=[], chunk_ids=[])
+        if not self.db_path.exists():
+            return empty
+        words = re.findall(r"[^\W_]+", query_text.lower(), flags=re.UNICODE)
+        tokens = [t for t in words if len(t) >= 2][:8]
+        if not tokens:
+            return empty
+
+        with self.connect(read_only=True) as conn:
+            if not self._graph_tables_ready(conn):
+                return empty
+            where = " OR ".join(["(LOWER(name) LIKE ? OR LOWER(summary) LIKE ?)"] * len(tokens))
+            params: list[Any] = []
+            for token in tokens:
+                params.extend([f"%{token}%", f"%{token}%"])
+            params.append(max_concepts)
+            seed_rows = conn.execute(
+                f"SELECT concept_id FROM concepts WHERE {where} ORDER BY name LIMIT ?",
+                params,
+            ).fetchall()
+            collected = {str(r["concept_id"]) for r in seed_rows}
+            if not collected:
+                return empty
+
+            frontier = list(collected)[:20]
+            for _ in range(max(0, max_hops)):
+                if not frontier:
+                    break
+                placeholders = ",".join("?" for _ in frontier)
+                neighbor_rows = conn.execute(
+                    f"""
+                    SELECT from_concept_id, to_concept_id FROM concept_edges
+                    WHERE from_concept_id IN ({placeholders})
+                       OR to_concept_id IN ({placeholders})
+                    LIMIT 200
+                    """,
+                    [*frontier, *frontier],
+                ).fetchall()
+                next_frontier: list[str] = []
+                for row in neighbor_rows:
+                    for cid in (str(row["from_concept_id"]), str(row["to_concept_id"])):
+                        if cid not in collected:
+                            collected.add(cid)
+                            if len(collected) >= max_concepts:
+                                break
+                            next_frontier.append(cid)
+                frontier = next_frontier[:20]
+                if len(collected) >= max_concepts:
+                    break
+
+            ids = sorted(collected)
+            id_placeholders = ",".join("?" for _ in ids)
+            concept_rows = conn.execute(
+                f"""
+                SELECT concept_id, name, type, summary FROM concepts
+                WHERE concept_id IN ({id_placeholders}) ORDER BY name
+                """,
+                ids,
+            ).fetchall()
+            concepts = [
+                {
+                    "concept_id": str(r["concept_id"]),
+                    "name": str(r["name"]),
+                    "type": str(r["type"]),
+                    "summary": str(r["summary"]),
+                }
+                for r in concept_rows
+            ]
+
+            edge_rows = conn.execute(
+                f"""
+                SELECT e.from_concept_id, e.to_concept_id, e.relation, e.weight,
+                       f.name AS from_name, t.name AS to_name
+                FROM concept_edges e
+                JOIN concepts f ON f.concept_id = e.from_concept_id
+                JOIN concepts t ON t.concept_id = e.to_concept_id
+                WHERE e.from_concept_id IN ({id_placeholders})
+                   OR e.to_concept_id IN ({id_placeholders})
+                ORDER BY e.weight DESC LIMIT 80
+                """,
+                [*ids, *ids],
+            ).fetchall()
+            edges = [
+                {
+                    "from_concept_id": str(r["from_concept_id"]),
+                    "to_concept_id": str(r["to_concept_id"]),
+                    "from_name": str(r["from_name"]),
+                    "to_name": str(r["to_name"]),
+                    "relation": str(r["relation"]),
+                    "weight": float(r["weight"]),
+                }
+                for r in edge_rows
+            ]
+
+            chunk_rows = conn.execute(
+                f"""
+                SELECT DISTINCT chunk_id FROM concept_mentions
+                WHERE concept_id IN ({id_placeholders}) ORDER BY chunk_id LIMIT ?
+                """,
+                [*ids, max_chunks],
+            ).fetchall()
+            return GraphContext(
+                concepts=concepts,
+                edges=edges,
+                chunk_ids=[str(r["chunk_id"]) for r in chunk_rows],
+            )
+
+    def graph_stats(self) -> dict[str, int]:
+        """Return concept graph row counts for health/stats surfaces."""
+        if not self.db_path.exists():
+            return {
+                "concepts": 0,
+                "concept_edges": 0,
+                "concept_mentions": 0,
+                "extracted_chunks": 0,
+                "summary_nodes": 0,
+            }
+        with self.connect(read_only=True) as conn:
+            if not self._graph_tables_ready(conn):
+                return {
+                    "concepts": 0,
+                    "concept_edges": 0,
+                    "concept_mentions": 0,
+                    "extracted_chunks": 0,
+                    "summary_nodes": 0,
+                }
+            counts = {}
+            for table in (
+                "concepts",
+                "concept_edges",
+                "concept_mentions",
+                "concept_extraction_state",
+            ):
+                counts[table] = int(conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0])
+            summary_nodes = (
+                int(conn.execute("SELECT COUNT(*) FROM summary_nodes").fetchone()[0])
+                if self._has_table(conn, "summary_nodes")
+                else 0
+            )
+            return {
+                "concepts": counts["concepts"],
+                "concept_edges": counts["concept_edges"],
+                "concept_mentions": counts["concept_mentions"],
+                "extracted_chunks": counts["concept_extraction_state"],
+                "summary_nodes": summary_nodes,
+            }
+
+    # ---- RAPTOR summaries + HippoRAG graph data ---------------------------------------
+
+    def get_summary_node_ids(self) -> set[str]:
+        """Return already-summarized node ids so RAPTOR runs are resumable."""
+        if not self.db_path.exists():
+            return set()
+        with self.connect(read_only=True) as conn:
+            if not self._has_table(conn, "summary_nodes"):
+                return set()
+            return {
+                str(r["summary_id"]) for r in conn.execute("SELECT summary_id FROM summary_nodes")
+            }
+
+    def get_summary_extracted_hashes(self, pass_name: str) -> dict[str, str]:
+        """Return {summary_id: content_hash} already processed by a summary pass."""
+        if not self.db_path.exists():
+            return {}
+        with self.connect(read_only=True) as conn:
+            if not self._has_table(conn, "summary_extraction_state"):
+                return {}
+            rows = conn.execute(
+                "SELECT summary_id, content_hash FROM summary_extraction_state WHERE pass_name = ?",
+                (pass_name,),
+            ).fetchall()
+            return {str(r["summary_id"]): str(r["content_hash"]) for r in rows}
+
+    def record_summary_extraction_state(self, states: Collection[ExtractionStateRecord]) -> None:
+        """Persist resumable state rows for Summary-First ontology passes."""
+        if not states:
+            return
+        now = datetime.now(UTC).isoformat()
+        with self.connect(read_only=False) as conn:
+            conn.executescript(_SCHEMA_SQL)
+            conn.executemany(
+                """
+                INSERT INTO summary_extraction_state
+                    (summary_id, content_hash, pass_name, extracted_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(summary_id, pass_name) DO UPDATE SET
+                    content_hash = excluded.content_hash,
+                    extracted_at = excluded.extracted_at
+                """,
+                [(s.chunk_id, s.content_hash, s.pass_name, now) for s in states],
+            )
+
+    def iter_summary_nodes(
+        self,
+        *,
+        artifact_id: str | None = None,
+        title: str | None = None,
+        level: int | None = 0,
+        limit: int | None = None,
+    ) -> list[SummaryNodeRecord]:
+        """Read RAPTOR summary nodes for Summary-First ontology extraction."""
+        if not self.db_path.exists():
+            return []
+        with self.connect(read_only=True) as conn:
+            if not self._has_table(conn, "summary_nodes"):
+                return []
+            clauses: list[str] = []
+            params: list[Any] = []
+            if artifact_id:
+                clauses.append("s.artifact_id = ?")
+                params.append(artifact_id)
+            if title:
+                clauses.append("LOWER(a.title) LIKE LOWER(?)")
+                params.append(f"%{title.strip()}%")
+            if level is not None:
+                clauses.append("s.level = ?")
+                params.append(int(level))
+            where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+            limit_sql = ""
+            if limit is not None and limit > 0:
+                limit_sql = "LIMIT ?"
+                params.append(int(limit))
+            rows = conn.execute(
+                f"""
+                SELECT s.summary_id, s.artifact_id, s.level, s.parent_id,
+                       s.title, s.summary_text, s.embedding_blob
+                FROM summary_nodes s
+                LEFT JOIN artifacts a ON a.artifact_id = s.artifact_id
+                {where}
+                ORDER BY s.artifact_id, s.level, s.summary_id
+                {limit_sql}
+                """,
+                params,
+            ).fetchall()
+            return [
+                SummaryNodeRecord(
+                    summary_id=str(r["summary_id"]),
+                    artifact_id=str(r["artifact_id"]),
+                    level=int(r["level"]),
+                    parent_id=str(r["parent_id"]) if r["parent_id"] is not None else None,
+                    title=str(r["title"]),
+                    summary_text=str(r["summary_text"]),
+                    embedding_blob=bytes(r["embedding_blob"])
+                    if r["embedding_blob"] is not None
+                    else None,
+                )
+                for r in rows
+            ]
+
+    def upsert_summary_nodes(self, nodes: Collection[SummaryNodeRecord]) -> None:
+        """Commit a batch of RAPTOR summary nodes in one WAL transaction."""
+        if not nodes:
+            return
+        with self.connect(read_only=False) as conn:
+            conn.executescript(_SCHEMA_SQL)
+            conn.executemany(
+                """
+                INSERT INTO summary_nodes
+                    (summary_id, artifact_id, level, parent_id, title, summary_text, embedding_blob)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(summary_id) DO UPDATE SET
+                    level = excluded.level,
+                    parent_id = excluded.parent_id,
+                    title = excluded.title,
+                    summary_text = excluded.summary_text,
+                    embedding_blob = COALESCE(summary_nodes.embedding_blob,
+                                              excluded.embedding_blob)
+                """,
+                [
+                    (
+                        n.summary_id,
+                        n.artifact_id,
+                        n.level,
+                        n.parent_id,
+                        n.title,
+                        n.summary_text,
+                        n.embedding_blob,
+                    )
+                    # Parents (higher levels) must exist before children reference them.
+                    for n in sorted(nodes, key=lambda node: node.level, reverse=True)
+                ],
+            )
+            conn.commit()
+
+    def get_summary_nodes(
+        self,
+        *,
+        artifact_id: str | None = None,
+        level: int | None = None,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        """Return RAPTOR summary nodes with xref provenance and decoded vectors."""
+        if not self.db_path.exists():
+            return []
+        with self.connect(read_only=True) as conn:
+            if not self._has_table(conn, "summary_nodes"):
+                return []
+            sql = """
+                SELECT s.summary_id, s.artifact_id, s.level, s.parent_id, s.title,
+                       s.summary_text, s.embedding_blob, a.xref_id, a.title AS artifact_title
+                FROM summary_nodes s
+                JOIN artifacts a ON a.artifact_id = s.artifact_id
+                WHERE 1 = 1
+            """
+            params: list[Any] = []
+            if artifact_id:
+                sql += " AND s.artifact_id = ?"
+                params.append(artifact_id)
+            if level is not None:
+                sql += " AND s.level = ?"
+                params.append(level)
+            sql += " ORDER BY s.level, s.title LIMIT ?"
+            params.append(limit)
+            return [
+                {
+                    "summary_id": str(r["summary_id"]),
+                    "artifact_id": str(r["artifact_id"]),
+                    "level": int(r["level"]),
+                    "parent_id": str(r["parent_id"]) if r["parent_id"] else None,
+                    "title": str(r["title"]),
+                    "summary_text": str(r["summary_text"]),
+                    "xref_id": str(r["xref_id"]),
+                    "artifact_title": str(r["artifact_title"]),
+                    "embedding": (
+                        [float(x) for x in np.frombuffer(r["embedding_blob"], dtype=np.float32)]
+                        if r["embedding_blob"]
+                        else None
+                    ),
+                }
+                for r in conn.execute(sql, params)
+            ]
+
+    def summary_context(
+        self,
+        query_text: str,
+        query_embedding: list[float] | None = None,
+        *,
+        top_k: int = 5,
+    ) -> list[dict[str, Any]]:
+        """Rank RAPTOR summaries by lexical overlap plus optional embeddinggemma cosine."""
+        if not self.db_path.exists():
+            return []
+        words = re.findall(r"[^\W_]+", query_text.lower(), flags=re.UNICODE)
+        tokens = [t for t in words if len(t) >= 2][:8]
+        if not tokens:
+            return []
+        with self.connect(read_only=True) as conn:
+            if not self._has_table(conn, "summary_nodes"):
+                return []
+            where = " OR ".join(
+                ["(LOWER(s.title) LIKE ? OR LOWER(s.summary_text) LIKE ?)"] * len(tokens)
+            )
+            params: list[Any] = []
+            for token in tokens:
+                params.extend([f"%{token}%", f"%{token}%"])
+            params.append(60)
+            rows = conn.execute(
+                f"""
+                SELECT s.summary_id, s.artifact_id, s.level, s.parent_id, s.title,
+                       s.summary_text, s.embedding_blob, a.xref_id
+                FROM summary_nodes s
+                JOIN artifacts a ON a.artifact_id = s.artifact_id
+                WHERE {where} LIMIT ?
+                """,
+                params,
+            ).fetchall()
+            q_vec = _normalize_vector(query_embedding) if query_embedding else None
+            scored: list[tuple[float, dict[str, Any]]] = []
+            for row in rows:
+                haystack = f"{row['title']} {row['summary_text']}".lower()
+                overlap = sum(1.0 for token in tokens if token in haystack) / len(tokens)
+                cosine = 0.0
+                if q_vec is not None and row["embedding_blob"]:
+                    vec = np.frombuffer(row["embedding_blob"], dtype=np.float32)
+                    if vec.shape == q_vec.shape:
+                        cosine = float(vec @ q_vec)
+                score = overlap + max(0.0, cosine)
+                scored.append(
+                    (
+                        score,
+                        {
+                            "summary_id": str(row["summary_id"]),
+                            "artifact_id": str(row["artifact_id"]),
+                            "level": int(row["level"]),
+                            "parent_id": str(row["parent_id"]) if row["parent_id"] else None,
+                            "title": str(row["title"]),
+                            "summary_text": str(row["summary_text"]),
+                            "xref_id": str(row["xref_id"]),
+                            "score": round(score, 6),
+                        },
+                    )
+                )
+            scored.sort(key=lambda item: item[0], reverse=True)
+            return [payload for _, payload in scored[:top_k]]
+
+    def concept_graph_data(self) -> tuple[dict[str, str], list[tuple[str, str, float]]]:
+        """Return concept names and weighted edges for NetworkX Personalized PageRank."""
+        if not self.db_path.exists():
+            return {}, []
+        with self.connect(read_only=True) as conn:
+            if not self._graph_tables_ready(conn):
+                return {}, []
+            names = {
+                str(r["concept_id"]): str(r["name"])
+                for r in conn.execute("SELECT concept_id, name FROM concepts")
+            }
+            edges = [
+                (
+                    str(r["from_concept_id"]),
+                    str(r["to_concept_id"]),
+                    float(r["weight"]),
+                )
+                for r in conn.execute(
+                    "SELECT from_concept_id, to_concept_id, weight FROM concept_edges"
+                )
+                if str(r["from_concept_id"]) in names and str(r["to_concept_id"]) in names
+            ]
+            return names, edges
+
+    def concept_artifact_rows(self, concept_id: str) -> list[tuple[str, str]]:
+        """Return (artifact_id, title) pairs mentioning a concept, most-mentioned first."""
+        if not self.db_path.exists():
+            return []
+        with self.connect(read_only=True) as conn:
+            if not self._graph_tables_ready(conn):
+                return []
+            rows = conn.execute(
+                """
+                SELECT a.artifact_id, a.title, COUNT(*) AS cnt
+                FROM concept_mentions m
+                JOIN artifacts a ON a.artifact_id = m.artifact_id
+                WHERE m.concept_id = ?
+                GROUP BY a.artifact_id
+                ORDER BY cnt DESC, a.title LIMIT 12
+                """,
+                (concept_id,),
+            ).fetchall()
+            return [(str(r["artifact_id"]), str(r["title"])) for r in rows]
+
+    def top_concept_ids(self, limit: int = 12) -> list[str]:
+        """Return the most-mentioned concept ids for concept-level RAPTOR nodes."""
+        if not self.db_path.exists():
+            return []
+        with self.connect(read_only=True) as conn:
+            if not self._graph_tables_ready(conn):
+                return []
+            rows = conn.execute(
+                """
+                SELECT c.concept_id FROM concepts c
+                LEFT JOIN concept_mentions m ON m.concept_id = c.concept_id
+                GROUP BY c.concept_id ORDER BY COUNT(m.chunk_id) DESC, c.name LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+            return [str(r["concept_id"]) for r in rows]
+
+    def chunk_ids_for_concepts(
+        self, concept_ids: Collection[str], *, limit: int = 200
+    ) -> list[str]:
+        """Return grounded chunk ids for a set of concepts (associative retrieval)."""
+        ids = list(concept_ids)
+        if not ids or not self.db_path.exists() or len(ids) > 900:
+            return []
+        placeholders = ",".join("?" for _ in ids)
+        with self.connect(read_only=True) as conn:
+            if not self._graph_tables_ready(conn):
+                return []
+            rows = conn.execute(
+                f"""
+                SELECT DISTINCT chunk_id FROM concept_mentions
+                WHERE concept_id IN ({placeholders}) ORDER BY chunk_id LIMIT ?
+                """,
+                [*ids, limit],
+            ).fetchall()
+            return [str(r["chunk_id"]) for r in rows]
+
+    def chunk_ids_for_artifacts(
+        self, artifact_ids: Collection[str], *, limit: int = 200
+    ) -> list[str]:
+        """Return chunk ids inside a set of artifacts (summary-mode retrieval)."""
+        ids = list(artifact_ids)
+        if not ids or not self.db_path.exists() or len(ids) > 900:
+            return []
+        placeholders = ",".join("?" for _ in ids)
+        with self.connect(read_only=True) as conn:
+            rows = conn.execute(
+                f"""
+                SELECT chunk_id FROM chunks WHERE artifact_id IN ({placeholders})
+                ORDER BY chunk_id LIMIT ?
+                """,
+                [*ids, limit],
+            ).fetchall()
+            return [str(r["chunk_id"]) for r in rows]
+
+    def concept_seed_ids(self, query_text: str, *, limit: int = 12) -> list[str]:
+        """Return concept ids whose name/summary matches the query, mention-count first."""
+        if not self.db_path.exists():
+            return []
+        words = re.findall(r"[^\W_]+", query_text.lower(), flags=re.UNICODE)
+        tokens = [t for t in words if len(t) >= 2][:8]
+        if not tokens:
+            return []
+        with self.connect(read_only=True) as conn:
+            if not self._graph_tables_ready(conn):
+                return []
+            where = " OR ".join(["(LOWER(c.name) LIKE ? OR LOWER(c.summary) LIKE ?)"] * len(tokens))
+            params: list[Any] = []
+            for token in tokens:
+                params.extend([f"%{token}%", f"%{token}%"])
+            params.append(limit)
+            rows = conn.execute(
+                f"""
+                SELECT c.concept_id FROM concepts c
+                LEFT JOIN concept_mentions m ON m.concept_id = c.concept_id
+                WHERE {where}
+                GROUP BY c.concept_id
+                ORDER BY COUNT(m.chunk_id) DESC, c.name LIMIT ?
+                """,
+                params,
+            ).fetchall()
+            return [str(r["concept_id"]) for r in rows]

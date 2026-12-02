@@ -1,0 +1,447 @@
+"""Shared headless KG pipeline controller for Web UI, REST API, and interactive CLI."""
+
+from __future__ import annotations
+
+import random
+import threading
+import time
+from datetime import UTC, datetime
+from typing import Any, Literal
+
+import httpx
+
+from rag_manager.graph import LEARNING_RELATIONS, STRUCTURAL_PASS
+from rag_manager.service import RagService
+
+KgStageName = Literal["structural", "raptor", "summary_ontology", "auto"]
+KgPipelineState = Literal[
+    "idle", "running", "paused", "awaiting_verify", "completed", "failed", "cancelled"
+]
+
+
+class _KgCancelledError(RuntimeError):
+    """Raised when the user cancels an active KG pipeline stage."""
+
+
+class KgPipelineManager:
+    """Thread-safe resumable KG pipeline runner with pause/resume and verification gates."""
+
+    def __init__(self, service: RagService) -> None:
+        self.service = service
+        self._lock = threading.Lock()
+        self._pause_event = threading.Event()
+        self._cancel_event = threading.Event()
+        self._worker: threading.Thread | None = None
+
+        self._state: KgPipelineState = "idle"
+        self._stage: str = "idle"
+        self._done: int = 0
+        self._total: int = 0
+        self._current_item: str = ""
+        self._raptor_model: str = service.config.llm_raptor_model or service.config.llm_model
+        self._ontology_model: str = service.config.llm_ontology_model or service.config.llm_model
+        self._pending_title: str | None = None
+        self._pending_limit: int | None = None
+        self._pending_force: bool = False
+        self._last_result: dict[str, Any] | None = None
+        self._error: str | None = None
+        self._updated_at: str = datetime.now(UTC).isoformat()
+
+    def _touch(self) -> None:
+        self._updated_at = datetime.now(UTC).isoformat()
+
+    def _check_pause_or_cancel(self) -> None:
+        while True:
+            if self._cancel_event.is_set():
+                raise _KgCancelledError("KG pipeline cancelled by user")
+            if not self._pause_event.is_set():
+                return
+            with self._lock:
+                if self._state == "running":
+                    self._state = "paused"
+                    self._touch()
+            time.sleep(0.2)
+
+    def list_proxy_models(self) -> dict[str, Any]:
+        """Query CLIProxyAPI /v1/models (resolved from ecosystem-registry.json)."""
+        base = self.service.config.llm_base_url.rstrip("/")
+        url = f"{base}/models"
+        headers: dict[str, str] = {}
+        if self.service.config.llm_api_key:
+            headers["Authorization"] = f"Bearer {self.service.config.llm_api_key}"
+        try:
+            with httpx.Client(timeout=3.0) as client:
+                resp = client.get(url, headers=headers)
+                resp.raise_for_status()
+                payload = resp.json()
+            raw = payload.get("data", []) if isinstance(payload, dict) else []
+            models = sorted(
+                {str(item["id"]) for item in raw if isinstance(item, dict) and item.get("id")}
+            )
+            return {"reachable": True, "base_url": base, "models": models, "error": None}
+        except Exception as exc:
+            return {
+                "reachable": False,
+                "base_url": base,
+                "models": [self.service.config.llm_model],
+                "error": type(exc).__name__,
+            }
+
+    def server_manager_health(self) -> dict[str, Any]:
+        """Probe Server Manager loopback URL (non-fatal)."""
+        url = self.service.config.server_manager_url.rstrip("/")
+        try:
+            with httpx.Client(timeout=2.0) as client:
+                resp = client.get(url)
+                return {"reachable": resp.status_code < 500, "url": url}
+        except Exception:
+            return {"reachable": False, "url": url}
+
+    def coverage_stats(self) -> dict[str, int]:
+        """Read-only SQLite coverage counts across books, RAPTOR summaries, and ontology."""
+        store = self.service.store
+        if not store.db_path.exists():
+            return {
+                "books_total": 0,
+                "books_with_raptor": 0,
+                "summary_nodes_l0": 0,
+                "summary_nodes_l1": 0,
+                "concepts": 0,
+                "concept_edges": 0,
+                "ontology_summaries_done": 0,
+            }
+        with store.connect(read_only=True) as conn:
+            books_total = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM artifacts WHERE source_app = 'books'"
+                ).fetchone()[0]
+            )
+            has_sum = store._has_table(conn, "summary_nodes")
+            books_raptor = (
+                int(
+                    conn.execute(
+                        "SELECT COUNT(DISTINCT artifact_id) FROM summary_nodes"
+                    ).fetchone()[0]
+                )
+                if has_sum
+                else 0
+            )
+            l0 = (
+                int(
+                    conn.execute("SELECT COUNT(*) FROM summary_nodes WHERE level = 0").fetchone()[0]
+                )
+                if has_sum
+                else 0
+            )
+            l1 = (
+                int(
+                    conn.execute("SELECT COUNT(*) FROM summary_nodes WHERE level = 1").fetchone()[0]
+                )
+                if has_sum
+                else 0
+            )
+            has_con = store._has_table(conn, "concepts")
+            concepts = (
+                int(conn.execute("SELECT COUNT(*) FROM concepts").fetchone()[0]) if has_con else 0
+            )
+            edges = (
+                int(conn.execute("SELECT COUNT(*) FROM concept_edges").fetchone()[0])
+                if store._has_table(conn, "concept_edges")
+                else 0
+            )
+            onto_done = (
+                int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM summary_extraction_state "
+                        "WHERE pass_name = 'summary_ontology'"
+                    ).fetchone()[0]
+                )
+                if store._has_table(conn, "summary_extraction_state")
+                else 0
+            )
+            return {
+                "books_total": books_total,
+                "books_with_raptor": books_raptor,
+                "summary_nodes_l0": l0,
+                "summary_nodes_l1": l1,
+                "concepts": concepts,
+                "concept_edges": edges,
+                "ontology_summaries_done": onto_done,
+            }
+
+    def status(self, *, include_probes: bool = True) -> dict[str, Any]:
+        """Return full KG pipeline status snapshot + coverage + ecosystem probes."""
+        with self._lock:
+            snap: dict[str, Any] = {
+                "ok": True,
+                "state": self._state,
+                "stage": self._stage,
+                "done": self._done,
+                "total": self._total,
+                "current_item": self._current_item,
+                "raptor_model": self._raptor_model,
+                "ontology_model": self._ontology_model,
+                "last_result": self._last_result,
+                "error": self._error,
+                "updated_at": self._updated_at,
+            }
+        snap["coverage"] = self.coverage_stats()
+        if include_probes:
+            snap["cli_proxy"] = self.list_proxy_models()
+            snap["server_manager"] = self.server_manager_health()
+        return snap
+
+    def verify_sample(
+        self,
+        stage: Literal["raptor", "summary_ontology"] = "raptor",
+        *,
+        sample_size: int = 5,
+    ) -> dict[str, Any]:
+        """Return a random sample and health metrics for interactive verification gates."""
+        store = self.service.store
+        k = max(1, min(sample_size, 25))
+        if not store.db_path.exists():
+            return {"ok": True, "stage": stage, "samples": [], "health": {}}
+
+        with store.connect(read_only=True) as conn:
+            if stage == "raptor":
+                if not store._has_table(conn, "summary_nodes"):
+                    return {"ok": True, "stage": stage, "samples": [], "health": {}}
+                rows = conn.execute(
+                    """
+                    SELECT s.summary_id, s.level, COALESCE(a.title, s.artifact_id) AS book_title,
+                           s.title AS section_title, s.summary_text,
+                           CASE WHEN s.embedding_blob IS NOT NULL THEN 1 ELSE 0 END AS has_emb
+                    FROM summary_nodes s
+                    LEFT JOIN artifacts a ON a.artifact_id = s.artifact_id
+                    """
+                ).fetchall()
+                short_cnt = sum(1 for r in rows if len(str(r["summary_text"]).strip()) < 40)
+                missing_emb = sum(1 for r in rows if not int(r["has_emb"]))
+                picked = random.sample(rows, min(k, len(rows))) if rows else []
+                return {
+                    "ok": True,
+                    "stage": "raptor",
+                    "health": {
+                        "total_nodes": len(rows),
+                        "short_count": short_cnt,
+                        "missing_embedding_count": missing_emb,
+                    },
+                    "samples": [
+                        {
+                            "summary_id": str(r["summary_id"]),
+                            "level": int(r["level"]),
+                            "book_title": str(r["book_title"]),
+                            "section_title": str(r["section_title"]),
+                            "snippet": str(r["summary_text"]).replace("\n", " ")[:320],
+                            "chars": len(str(r["summary_text"])),
+                            "has_embedding": bool(r["has_emb"]),
+                        }
+                        for r in picked
+                    ],
+                }
+
+            # summary_ontology verification
+            if not store._has_table(conn, "concept_edges"):
+                return {"ok": True, "stage": stage, "samples": [], "health": {}}
+            rows = conn.execute(
+                """
+                SELECT c1.name AS src, e.relation, c2.name AS dst, e.weight
+                FROM concept_edges e
+                JOIN concepts c1 ON c1.concept_id = e.from_concept_id
+                JOIN concepts c2 ON c2.concept_id = e.to_concept_id
+                WHERE e.relation NOT IN ('contains_section', 'card_front', 'wikilink')
+                """
+            ).fetchall()
+            valid_set = set(LEARNING_RELATIONS)
+            valid_cnt = sum(1 for r in rows if str(r["relation"]).upper() in valid_set)
+            pct = round((100.0 * valid_cnt / len(rows)), 1) if rows else 0.0
+            picked = random.sample(rows, min(k * 2, len(rows))) if rows else []
+            return {
+                "ok": True,
+                "stage": "summary_ontology",
+                "health": {
+                    "total_non_structural_edges": len(rows),
+                    "valid_ontology_edges": valid_cnt,
+                    "valid_ontology_pct": pct,
+                },
+                "samples": [
+                    {
+                        "source": str(r["src"]),
+                        "relation": str(r["relation"]),
+                        "target": str(r["dst"]),
+                        "weight": float(r["weight"]),
+                        "valid": str(r["relation"]).upper() in valid_set,
+                    }
+                    for r in picked
+                ],
+            }
+
+    def start(
+        self,
+        stage: KgStageName = "auto",
+        *,
+        title: str | None = None,
+        limit: int | None = None,
+        raptor_model: str | None = None,
+        ontology_model: str | None = None,
+        force: bool = False,
+        auto_pause_for_verify: bool = True,
+    ) -> dict[str, Any]:
+        """Launch a KG pipeline stage in a background worker thread."""
+        with self._lock:
+            if self._worker is not None and self._worker.is_alive():
+                return {
+                    "ok": False,
+                    "error": "KG pipeline is already running",
+                    "state": self._state,
+                }
+            if raptor_model:
+                self._raptor_model = raptor_model.strip()
+                self.service.config.llm_raptor_model = self._raptor_model
+            if ontology_model:
+                self._ontology_model = ontology_model.strip()
+                self.service.config.llm_ontology_model = self._ontology_model
+            self._pending_title = title
+            self._pending_limit = limit
+            self._pending_force = force
+            self._pause_event.clear()
+            self._cancel_event.clear()
+            self._state = "running"
+            self._stage = stage
+            self._done = 0
+            self._total = 0
+            self._current_item = ""
+            self._error = None
+            self._touch()
+
+            self._worker = threading.Thread(
+                target=self._run_worker,
+                args=(stage, title, limit, force, auto_pause_for_verify),
+                daemon=True,
+            )
+            self._worker.start()
+        return self.status(include_probes=False)
+
+    def _on_progress(self, done: int, total: int, item: str) -> None:
+        self._check_pause_or_cancel()
+        with self._lock:
+            if self._state == "paused":
+                self._state = "running"
+            self._done = done
+            self._total = total
+            self._current_item = item
+            self._touch()
+
+    def _run_worker(
+        self,
+        stage: KgStageName,
+        title: str | None,
+        limit: int | None,
+        force: bool,
+        auto_pause_for_verify: bool,
+    ) -> None:
+        try:
+            result: dict[str, Any] = {}
+            if stage in ("structural", "auto"):
+                with self._lock:
+                    self._stage = "structural"
+                    self._touch()
+                result["structural"] = self.service.extract_graph(
+                    passes=[STRUCTURAL_PASS],
+                    title=title,
+                    limit=limit,
+                    force=force,
+                    progress_cb=self._on_progress,
+                )
+                self._check_pause_or_cancel()
+
+            if stage in ("raptor", "auto"):
+                with self._lock:
+                    self._stage = "raptor"
+                    self._done = 0
+                    self._total = 0
+                    self._touch()
+                result["raptor"] = self.service.summarize_graph(
+                    title=title,
+                    limit=limit,
+                    force=force,
+                    progress_cb=self._on_progress,
+                )
+                if stage == "auto" and auto_pause_for_verify:
+                    with self._lock:
+                        self._last_result = result
+                        self._state = "awaiting_verify"
+                        self._stage = "raptor"
+                        self._touch()
+                    return
+
+            if stage == "summary_ontology" or (stage == "auto" and not auto_pause_for_verify):
+                with self._lock:
+                    self._stage = "summary_ontology"
+                    self._done = 0
+                    self._total = 0
+                    self._touch()
+                result["summary_ontology"] = self.service.extract_summary_ontology(
+                    title=title,
+                    limit=limit,
+                    force=force,
+                    progress_cb=self._on_progress,
+                )
+
+            with self._lock:
+                self._last_result = result
+                self._state = "completed"
+                self._touch()
+        except _KgCancelledError:
+            with self._lock:
+                self._state = "cancelled"
+                self._touch()
+        except Exception as exc:
+            with self._lock:
+                self._state = "failed"
+                self._error = str(exc)[:300]
+                self._touch()
+
+    def pause(self) -> dict[str, Any]:
+        self._pause_event.set()
+        with self._lock:
+            if self._state == "running":
+                self._state = "paused"
+                self._touch()
+        return self.status(include_probes=False)
+
+    def resume(self) -> dict[str, Any]:
+        self._pause_event.clear()
+        with self._lock:
+            if self._state == "paused":
+                self._state = "running"
+                self._touch()
+        return self.status(include_probes=False)
+
+    def cancel(self) -> dict[str, Any]:
+        self._cancel_event.set()
+        self._pause_event.clear()
+        return self.status(include_probes=False)
+
+    def approve(self) -> dict[str, Any]:
+        """Approve the Stage 3 RAPTOR verification gate and launch Stage 4 ontology."""
+        with self._lock:
+            if self._state != "awaiting_verify":
+                return {
+                    "ok": False,
+                    "error": f"Cannot approve in state '{self._state}'",
+                    "state": self._state,
+                }
+            title = self._pending_title
+            limit = self._pending_limit
+            force = self._pending_force
+        return self.start(
+            "summary_ontology",
+            title=title,
+            limit=limit,
+            raptor_model=self._raptor_model,
+            ontology_model=self._ontology_model,
+            force=force,
+            auto_pause_for_verify=False,
+        )

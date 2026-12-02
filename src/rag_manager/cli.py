@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import json
 import sys
+from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from typing import Annotated, Any
 
 import httpx
 import typer
 
+from rag_manager.benchmark import DEFAULT_STUDY_QUERIES, render_benchmark, run_reranker_benchmark
 from rag_manager.config import RagConfig, load_ecosystem_secrets
 from rag_manager.connectors.anki import AnkiUnavailableError
 from rag_manager.connectors.books import RenderImageMode
@@ -31,6 +34,8 @@ app = typer.Typer(
     help="Central multimodal RAG CLI & loopback server for the 5-App Learning Pentagram.",
     no_args_is_help=True,
 )
+graph_app = typer.Typer(name="graph", help="LightRAG-style concept graph operations.")
+app.add_typer(graph_app, name="graph")
 
 
 def _emit(payload: dict[str, Any], *, as_json: bool) -> None:
@@ -40,8 +45,15 @@ def _emit(payload: dict[str, Any], *, as_json: bool) -> None:
         sys.stdout.write(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
 
 
-def _build_service(db_path: Path | None) -> RagService:
-    cfg = RagConfig.from_environment()
+def _benchmark_progress(done: int, total: int, query: str) -> None:
+    """Emit the live ASCII progress bar required for multi-item terminal runs."""
+    filled = "#" * done
+    remaining = "-" * (total - done)
+    sys.stderr.write(f"[{filled}{remaining}] {done}/{total} ({done * 100 // total}%) | {query}\n")
+
+
+def _build_service(db_path: Path | None, config: RagConfig | None = None) -> RagService:
+    cfg = config or RagConfig.from_environment()
     resolved_db = db_path or cfg.db_path
     return RagService(
         cfg,
@@ -227,6 +239,13 @@ def search(
         bool,
         typer.Option("--fts-only", help="Skip Ollama query embedding and run FTS5 only."),
     ] = False,
+    mode: Annotated[
+        str,
+        typer.Option(
+            "--mode",
+            help="hybrid (default), graph, associative, summary (semantic/keyword alias).",
+        ),
+    ] = "hybrid",
     json_output: Annotated[bool, typer.Option("--json", help="Emit single-line JSON.")] = False,
     db_path: Annotated[Path | None, typer.Option("--db", help="Override SQLite DB path.")] = None,
 ) -> None:
@@ -243,8 +262,72 @@ def search(
             title=title,
             modality=modality,
             fts_only=fts_only,
+            mode=mode,
         )
         _emit(payload, as_json=json_output)
+    except ValueError as exc:
+        _emit({"ok": False, "error": str(exc)}, as_json=json_output)
+        raise typer.Exit(code=EXIT_INVALID_INPUT) from exc
+    finally:
+        svc.close()
+
+
+@app.command("benchmark-reranker")
+def benchmark_reranker(
+    query: Annotated[
+        list[str] | None,
+        typer.Option("--query", help="Study query (repeatable); defaults to 5 subject queries."),
+    ] = None,
+    top_k: Annotated[int, typer.Option("--top-k", help="Results shown per query.")] = 3,
+    mode: Annotated[
+        str | None, typer.Option("--mode", help="local_lexical or http (env default).")
+    ] = None,
+    url: Annotated[
+        str | None, typer.Option("--url", help="HTTP /rerank endpoint for http mode.")
+    ] = None,
+    model: Annotated[str | None, typer.Option("--model", help="Cross-encoder model name.")] = None,
+    top_n: Annotated[
+        int | None, typer.Option("--top-n", help="Reranker candidate pool size.")
+    ] = None,
+    json_output: Annotated[bool, typer.Option("--json", help="Emit single-line JSON.")] = False,
+    db_path: Annotated[Path | None, typer.Option("--db", help="Override SQLite DB path.")] = None,
+) -> None:
+    """Benchmark Stage 2 reranking against baseline RRF (offline FTS5-only)."""
+    base = RagConfig.from_environment()
+    resolved_mode = (mode or base.reranker_mode).strip().lower()
+    if resolved_mode not in ("local_lexical", "http"):
+        message = f"Unknown reranker mode '{resolved_mode}' (expected: local_lexical, http)"
+        _emit({"ok": False, "error": message}, as_json=json_output)
+        raise typer.Exit(code=EXIT_INVALID_INPUT)
+    resolved_url = (url if url is not None else base.reranker_url).strip().rstrip("/")
+    if resolved_mode == "http" and not resolved_url:
+        message = "HTTP mode requires --url or RAG_MANAGER_RERANKER_URL"
+        _emit({"ok": False, "error": message}, as_json=json_output)
+        raise typer.Exit(code=EXIT_INVALID_INPUT)
+    if top_k < 1:
+        _emit({"ok": False, "error": "--top-k must be >= 1"}, as_json=json_output)
+        raise typer.Exit(code=EXIT_INVALID_INPUT)
+
+    cfg = replace(
+        base,
+        reranker_enabled=True,
+        reranker_mode=resolved_mode,  # type: ignore[arg-type]
+        reranker_url=resolved_url,
+        reranker_model=(model or base.reranker_model).strip(),
+        reranker_top_n=max(top_k, top_n if top_n is not None else base.reranker_top_n),
+    )
+    svc = _build_service(db_path, cfg)
+    try:
+        report = run_reranker_benchmark(
+            svc,
+            query or DEFAULT_STUDY_QUERIES,
+            top_k=top_k,
+            progress_cb=None if json_output else _benchmark_progress,
+        )
+        if json_output:
+            _emit(report, as_json=True)
+        else:
+            sys.stdout.write(render_benchmark(report) + "\n")
     finally:
         svc.close()
 
@@ -472,6 +555,137 @@ def ingest_anki(
         svc.close()
 
 
+@graph_app.command("extract")
+def graph_extract(
+    passes: Annotated[
+        str,
+        typer.Option("--pass", help="Comma-separated passes: structural, llm."),
+    ] = "structural",
+    use_llm: Annotated[
+        bool, typer.Option("--llm", help="Also run the opt-in cloud LLM pass.")
+    ] = False,
+    title: Annotated[
+        str | None, typer.Option("--title", help="Limit to matching book title.")
+    ] = None,
+    xref_id: Annotated[str | None, typer.Option("--xref-id", help="Limit to one xref_id.")] = None,
+    artifact_id: Annotated[
+        str | None, typer.Option("--artifact-id", help="Limit to one artifact_id.")
+    ] = None,
+    limit: Annotated[int | None, typer.Option("--limit", help="Max chunks to scan.")] = None,
+    batch_size: Annotated[
+        int | None, typer.Option("--batch-size", help="Write batch size.")
+    ] = None,
+    force: Annotated[
+        bool, typer.Option("--force", help="Re-extract chunks even with a matching hash.")
+    ] = False,
+    json_output: Annotated[bool, typer.Option("--json", help="Emit single-line JSON.")] = False,
+    db_path: Annotated[Path | None, typer.Option("--db", help="Override SQLite DB path.")] = None,
+) -> None:
+    """Extract concepts from chunks already embedded in SQLite (resumable by hash)."""
+    selected = [p.strip() for p in passes.split(",") if p.strip()]
+    svc = _build_service(db_path)
+    try:
+        progress_cb: Callable[[int, int, str], None] | None = None
+        if not json_output:
+
+            def _progress(done: int, total: int, chunk_id: str) -> None:
+                width = 24
+                filled = int(width * done / total) if total else width
+                bar = "#" * filled + "-" * (width - filled)
+                pct = (100 * done // total) if total else 100
+                sys.stderr.write(f"\r[{bar}] {done}/{total} ({pct}%) | {chunk_id}")
+                sys.stderr.flush()
+
+            progress_cb = _progress
+        payload = svc.extract_graph(
+            passes=selected or ["structural"],
+            title=title,
+            xref_id=xref_id,
+            artifact_id=artifact_id,
+            limit=limit,
+            force=force,
+            batch_size=batch_size,
+            use_llm=use_llm,
+            progress_cb=progress_cb,
+        )
+        if not json_output:
+            sys.stderr.write("\n")
+        _emit(payload, as_json=json_output)
+    except ValueError as exc:
+        _emit({"ok": False, "error": str(exc)}, as_json=json_output)
+        raise typer.Exit(code=EXIT_INVALID_INPUT) from exc
+    except Exception as exc:
+        _emit({"ok": False, "error": str(exc)}, as_json=json_output)
+        raise typer.Exit(code=EXIT_RUNTIME_ERROR) from exc
+    finally:
+        svc.close()
+
+
+@graph_app.command("summarize")
+def graph_summarize(
+    title: Annotated[
+        str | None, typer.Option("--title", help="Limit to matching book title.")
+    ] = None,
+    artifact_id: Annotated[
+        str | None, typer.Option("--artifact-id", help="Limit to one artifact_id.")
+    ] = None,
+    limit: Annotated[int | None, typer.Option("--limit", help="Max chunks to scan.")] = None,
+    max_sections: Annotated[
+        int | None, typer.Option("--max-sections", help="Max section summaries to build.")
+    ] = None,
+    force: Annotated[bool, typer.Option("--force", help="Re-summarize existing nodes.")] = False,
+    json_output: Annotated[bool, typer.Option("--json", help="Emit single-line JSON.")] = False,
+    db_path: Annotated[Path | None, typer.Option("--db", help="Override SQLite DB path.")] = None,
+) -> None:
+    """Build RAPTOR Section -> Book -> Concept summaries via the cloud LLM."""
+    svc = _build_service(db_path)
+    try:
+        progress_cb: Callable[[int, int, str], None] | None = None
+        if not json_output:
+
+            def _progress(done: int, total: int, label: str) -> None:
+                width = 24
+                filled = int(width * done / total) if total else width
+                bar = "#" * filled + "-" * (width - filled)
+                pct = (100 * done // total) if total else 100
+                sys.stderr.write(f"\r[{bar}] {done}/{total} ({pct}%) | {label}")
+                sys.stderr.flush()
+
+            progress_cb = _progress
+        payload = svc.summarize_graph(
+            title=title,
+            artifact_id=artifact_id,
+            limit=limit,
+            max_sections=max_sections,
+            force=force,
+            progress_cb=progress_cb,
+        )
+        if not json_output:
+            sys.stderr.write("\n")
+        _emit(payload, as_json=json_output)
+    except ValueError as exc:
+        _emit({"ok": False, "error": str(exc)}, as_json=json_output)
+        raise typer.Exit(code=EXIT_INVALID_INPUT) from exc
+    except Exception as exc:
+        _emit({"ok": False, "error": str(exc)}, as_json=json_output)
+        raise typer.Exit(code=EXIT_RUNTIME_ERROR) from exc
+    finally:
+        svc.close()
+
+
+@graph_app.command("stats")
+def graph_stats(
+    json_output: Annotated[bool, typer.Option("--json", help="Emit single-line JSON.")] = False,
+    db_path: Annotated[Path | None, typer.Option("--db", help="Override SQLite DB path.")] = None,
+) -> None:
+    """Show concept/edge/mention counts and the non-secret cloud LLM endpoint status."""
+    svc = _build_service(db_path)
+    try:
+        _emit(svc.graph_stats(), as_json=json_output)
+    finally:
+        svc.close()
+
+
 def main() -> None:
     """Console script entry point."""
     app()
@@ -479,3 +693,135 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
+
+@app.command("kg-status")
+def kg_status(
+    json_output: Annotated[bool, typer.Option("--json", help="Emit single-line JSON.")] = False,
+    db_path: Annotated[Path | None, typer.Option("--db", help="Override SQLite DB path.")] = None,
+) -> None:
+    """Show Summary-First KG coverage, CLIProxyAPI models, and Server Manager health."""
+    from rag_manager.kg_pipeline import KgPipelineManager
+
+    svc = _build_service(db_path)
+    try:
+        data = KgPipelineManager(svc).status(include_probes=True)
+    finally:
+        svc.close()
+
+    if json_output:
+        typer.echo(json.dumps(data, ensure_ascii=False))
+    else:
+        cov = data["coverage"]
+        proxy = data.get("cli_proxy", {})
+        sm = data.get("server_manager", {})
+        typer.echo(
+            f"Books w/ RAPTOR: {cov['books_with_raptor']}/{cov['books_total']} "
+            f"(L0={cov['summary_nodes_l0']}, L1={cov['summary_nodes_l1']}) | "
+            f"Concepts={cov['concepts']} Edges={cov['concept_edges']} "
+            f"OntologySummaries={cov['ontology_summaries_done']}"
+        )
+        typer.echo(
+            f"CLIProxyAPI ({proxy.get('base_url')}): "
+            f"{'online' if proxy.get('reachable') else 'offline'} "
+            f"({len(proxy.get('models', []))} models)"
+        )
+        typer.echo(
+            f"Server Manager ({sm.get('url')}): {'online' if sm.get('reachable') else 'offline'}"
+        )
+
+
+@app.command("kg-verify")
+def kg_verify(
+    stage: Annotated[
+        str, typer.Option("--stage", help="Stage to sample: raptor or summary_ontology.")
+    ] = "raptor",
+    sample: Annotated[int, typer.Option("--sample", min=1, max=25, help="Sample size.")] = 5,
+    json_output: Annotated[bool, typer.Option("--json", help="Emit single-line JSON.")] = False,
+    db_path: Annotated[Path | None, typer.Option("--db", help="Override SQLite DB path.")] = None,
+) -> None:
+    """Inspect a random sample of RAPTOR summaries or Learning-Ontology edges."""
+    from rag_manager.kg_pipeline import KgPipelineManager
+
+    if stage not in ("raptor", "summary_ontology"):
+        typer.echo("Error: --stage must be 'raptor' or 'summary_ontology'", err=True)
+        raise typer.Exit(code=2)
+    svc = _build_service(db_path)
+    try:
+        data = KgPipelineManager(svc).verify_sample(
+            "raptor" if stage == "raptor" else "summary_ontology",
+            sample_size=sample,
+        )
+    finally:
+        svc.close()
+
+    if json_output:
+        typer.echo(json.dumps(data, ensure_ascii=False))
+    else:
+        typer.echo(json.dumps(data, indent=2, ensure_ascii=False))
+
+
+@app.command("kg-wizard")
+def kg_wizard(
+    title: Annotated[
+        str | None, typer.Option("--title", help="Optional book title filter.")
+    ] = None,
+    limit: Annotated[int | None, typer.Option("--limit", help="Optional chunk/node cap.")] = None,
+    db_path: Annotated[Path | None, typer.Option("--db", help="Override SQLite DB path.")] = None,
+) -> None:
+    """Interactive Summary-First KG wizard with pause/resume & verification gates."""
+    from rag_manager.graph import STRUCTURAL_PASS
+    from rag_manager.kg_pipeline import KgPipelineManager
+
+    svc = _build_service(db_path)
+    try:
+        mgr = KgPipelineManager(svc)
+        st = mgr.status(include_probes=True)
+        cov = st["coverage"]
+        models = st.get("cli_proxy", {}).get("models") or [svc.config.llm_model]
+        typer.echo(
+            f"KG Coverage: {cov['books_with_raptor']}/{cov['books_total']} books w/ RAPTOR | "
+            f"Concepts={cov['concepts']} Edges={cov['concept_edges']}"
+        )
+        typer.echo(f"Available CLIProxyAPI models ({len(models)}): {', '.join(models[:10])}")
+
+        raptor_model = typer.prompt("RAPTOR model (budget ~30-35 IQ)", default=st["raptor_model"])
+        onto_model = typer.prompt("Ontology model (smart ~55-65+ IQ)", default=st["ontology_model"])
+        svc.config.llm_raptor_model = raptor_model.strip()
+        svc.config.llm_ontology_model = onto_model.strip()
+
+        def _bar(done: int, total: int, item: str) -> None:
+            pct = int(100 * done / total) if total else 0
+            filled = int(20 * done / total) if total else 0
+            typer.echo(
+                f"\r[{'#' * filled}{'-' * (20 - filled)}] {done}/{total} ({pct}%) | {item[:40]}",
+                nl=False,
+            )
+
+        typer.echo("\n[Stage 1] Running zero-LLM structural pass...")
+        s1 = svc.extract_graph(passes=[STRUCTURAL_PASS], title=title, limit=limit)
+        typer.echo(f"Stage 1 done: extracted={s1['extracted']} skipped={s1['skipped']}")
+
+        typer.echo(f"\n[Stage 3] Running RAPTOR summaries ({svc.config.llm_raptor_model})...")
+        s3 = svc.summarize_graph(title=title, limit=limit, progress_cb=_bar)
+        typer.echo(
+            f"\nStage 3 done: written={s3['summaries_written']} "
+            f"skipped={s3['skipped']} errors={len(s3['errors'])}"
+        )
+
+        sample3 = mgr.verify_sample("raptor", sample_size=5)
+        typer.echo("\n--- Stage 3 Verification Sample ---")
+        typer.echo(json.dumps(sample3, indent=2, ensure_ascii=False))
+
+        if typer.confirm("Approve Stage 3 and run Stage 4 (Summary-First Learning-Ontology)?"):
+            typer.echo(f"\n[Stage 4] Running Ontology ({svc.config.llm_ontology_model})...")
+            s4 = svc.extract_summary_ontology(title=title, limit=limit, progress_cb=_bar)
+            typer.echo(
+                f"\nStage 4 done: extracted={s4['extracted']} "
+                f"edges_written={s4['edges_written']} filtered={s4['edges_filtered']}"
+            )
+            sample4 = mgr.verify_sample("summary_ontology", sample_size=5)
+            typer.echo("\n--- Stage 4 Verification Sample ---")
+            typer.echo(json.dumps(sample4, indent=2, ensure_ascii=False))
+    finally:
+        svc.close()

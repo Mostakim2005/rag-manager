@@ -85,6 +85,48 @@ flowchart LR
   * `src/rag_manager/catalog.py :: get_book_cover`
   * `src/rag_manager/db.py :: get_indexed_books_by_path`
 
+### [DECISION: Stage-2-Reranking-Enablement-And-Benchmark] | Aliases: reranker, local_lexical, cross-encoder, http /rerank, top-40, benchmark-reranker
+> **1-Line Summary:** Enable Stage 2 reranking at the user environment level with `RAG_MANAGER_RERANKER_ENABLED=true` / `RAG_MANAGER_RERANKER_TOP_N=40`, keep `local_lexical` as the zero-dependency offline default, and verify both modes with a repeatable FTS5-only CLI benchmark that shows top-3 before/after.
+* **Decision Maker:** `[DECIDED BY: HUMAN]` *(Stage 2 prompt; agent implementation)*
+* **Original User Intention:** Benchmark offline contextual reranking against baseline RRF on five study queries first, then verify a live HTTP cross-encoder once an endpoint is supplied — without adding heavy local ML dependencies.
+* **Chosen Strategy:**
+  1. **Offline-first default:** `LexicalContextualReranker` boosts body term coverage, title/chapter coverage, and exact-phrase matches over the top-40 RRF candidate pool; it needs no Ollama, no cloud LLM, and no new dependency.
+  2. **Pluggable HTTP path:** `HttpCrossEncoderReranker` posts OpenAI/Cohere/Jina/TEI-style `{"model","query","documents","top_n"}` to `RAG_MANAGER_RERANKER_URL` and falls back to the original RRF order on any error/timeout (never silently drops results).
+  3. **One-command evidence:** `rag-manager benchmark-reranker` runs both paths through the real `RagService.search` code using `fts_only=True`, prints a live progress bar to `stderr`, and supports `--json` with exit codes `0`/`2`.
+* **Known Trade-off:** The offline boost is additive with a fixed magnitude (`0.35*coverage + 0.15*meta_coverage + 0.25*phrase`), which is large relative to RRF scores (~0.016). It therefore behaves as a strong lexical reorder rather than a gentle nudge: it recovers a missed Kirchhoff passage but can promote TOC/answer-key chunks over explanatory ones (observed on `"opportunity cost in economics"`). The HTTP cross-encoder path is the intended remedy for that class of false positive.
+* **Code Anchors:**
+  * `src/rag_manager/reranker.py :: LexicalContextualReranker`, `:: HttpCrossEncoderReranker`, `:: create_reranker`
+  * `src/rag_manager/benchmark.py :: run_reranker_benchmark`
+  * `src/rag_manager/cli.py :: benchmark_reranker`
+  * `src/rag_manager/service.py :: RagService.search`
+
+### [DECISION: Centralized-LightRAG-Concept-Graph-And-Switchable-Vector-Backend] | Aliases: lightrag, hipporag, raptor, learning ontology, graphrag, concept graph, sqlite-vec, ssd vector, ram matrix, antigravity on demand, 3-tier library
+> **1-Line Summary:** Centralize a LightRAG + Learning-Ontology + HippoRAG (Personalized PageRank) + optional RAPTOR knowledge graph inside `RAG Manager`'s SQLite WAL DB (consumed by DeepTutor and MCP/CLI agents via `:27130`), pair it with Antigravity on-demand synthesis, and support switchable RAM vs. SSD (`sqlite-vec` / pre-filtered) vector search for 16 GB RAM CPU-only hardware.
+* **Decision Maker:** `[DECIDED BY: HUMAN]` *(planning recorded; implementation deferred)*
+* **Original User Intention:** Build deep conceptual understanding, intuition, and prerequisite mastery across hundreds to thousands of 1,000-page books on a Ryzen 5 5600G + 16 GB RAM + SSD (no discrete GPU), keeping LLM token costs low (incremental per-book extraction with ~40+ AAII models) and avoiding duplicate indexes in DeepTutor.
+* **Options Considered:**
+  * **Rejected — Full Microsoft GraphRAG, Graphiti/Zep, or Local CPU LLM Extraction:** Microsoft GraphRAG requires expensive community re-summarization whenever new books are added; temporal graphs like Graphiti fit live chat rather than static textbooks; local CPU LLM extraction on a 5600G takes hours/days per book and violates `[TRAP: Ollama-Memory-And-Model-Thrashing]`.
+  * **Rejected — Separate Graph Index Only Inside DeepTutor:** Duplicates book chunks/embeddings and cuts off Obsidian, Anki, and coding agents from the concept graph.
+  * **Chosen — 3-Tier Hybrid Architecture Inside `RAG Manager`:**
+    1. **Tier 1 (All Books, 100% Local):** SQLite FTS5 + zero-LLM structural graph (book TOC, headings, Obsidian `[[wikilinks]]`, Anki fronts, `xref_edges`).
+    2. **Tier 2 (Active Shelf, Switchable RAM/SSD Vectors):** Local `embeddinggemma-2:440m` embeddings with a configurable backend (`ram` NumPy matrix for small/active sets, or `ssd` via `sqlite-vec` / pre-filtered book slices / `float16` mmap once chunk count grows on 16 GB RAM).
+    3. **Tier 3 (Deep Study Books — Summary-First KG + Reranker):**
+       * **Cross-Encoder Reranker + Contextual Retrieval:** Rerank top-40 hybrid (`FTS5` + vector RRF) candidates using a lightweight cross-encoder (e.g., BGE-Reranker / Qwen3-Reranker) at **zero indexing token cost**.
+       * **Summary-First Graph (LazyGraphRAG / HippoRAG 2 style):** Run **RAPTOR chapter summaries first** using a cheap ~30–35 IQ model (`summary_nodes`), then run **Learning-Ontology + LightRAG entity extraction & deduplication** (`PREREQUISITE_OF`, `DERIVED_FROM`, `ANALOGY_OF`, `CONTRASTS_WITH`, `SPECIAL_CASE_OF`, `APPLIES_TO`) on top of those ~1,500–2,000 chapter summaries using a stronger ~55–65+ IQ model (25×–40× lower token cost and far less front-matter noise than per-chunk extraction).
+       * **HippoRAG Associative Recall:** Zero-LLM `NetworkX` Personalized PageRank over the resulting deduplicated graph at query time. Every stage is cached per content hash for pause/resume and verification checkpoints.
+* **Links:** `[WISHLIST: Centralized-LightRAG-Concept-Graph]`, `[WISHLIST: Switchable-RAM-And-SSD-Vector-Backend]`, `[DECISION: In-Memory-Vector-Cache-Over-Vector-DB-Migration]`, `[DECISION: Standalone-RAG-Manager-Over-DeepTutor-Subpackage]`
+* **Implementation Status:** `[DECIDED BY: AGENT]` Tier 1 + Tier 3 landed in `src/rag_manager/graph.py` (`concepts`, `concept_edges`, `concept_mentions`, `summary_nodes`, Learning-Ontology relations, NetworkX PPR, resumable RAPTOR, plus Stage 4 `extract_summary_ontology` with strict `LEARNING_RELATIONS` filtering and per-stage `RAG_MANAGER_RAPTOR_MODEL` / `RAG_MANAGER_ONTOLOGY_MODEL` routing); Stage 2 pluggable `Reranker` (`LexicalContextualReranker` + `HttpCrossEncoderReranker`) landed in `src/rag_manager/reranker.py` & `src/rag_manager/service.py :: search`; DeepTutor stays pointer-only via `deeptutor/extensions/pentagram/rag_manager.py :: SUPPORTED_MODES`. Tier 2 (RAM/SSD switchable vectors) remains deferred. No local Ollama LLM is ever used for extraction/summarization.
+
+### [DECISION: Text-Only-First-And-Skip-Scanned-PDFs] | Aliases: --images none, backfill_images, scanned pdf, fast ingest
+> **1-Line Summary:** `[DECIDED BY: HUMAN]` Ingest proper text-layer PDFs and EPUBs with `--images none` first for fast local embedding, skip scanned-only PDFs for now, and backfill `page_image` chunks later via `backfill_images=True` without re-embedding text.
+* **Chosen Strategy:**
+  1. **Text-Only First (`--images none`):** Embed all text chunks first using `embeddinggemma-2:440m` so multi-book batches finish rapidly without CPU vision-encoding bottlenecks.
+  2. **Skip Scanned-Only PDFs:** Pre-check PDFs for an embedded text layer before batch ingestion; skip image-only scanned PDFs until a dedicated OCR/image pass is scheduled.
+  3. **Deferred Image Backfill:** Run `ingest_book_file(..., render_images="auto", backfill_images=True)` later on selected visual/diagram-heavy books; `store.get_cached_chunk_vectors(...)` reuses 100% of existing text embeddings and embeds only the newly rendered `page_image` chunks.
+* **Protected Code Anchors:**
+  * `src/rag_manager/ingest/pipeline.py :: ingest_book_file`
+  * `src/rag_manager/connectors/books.py :: extract_pdf_book`
+
 ---
 
 ## 2. Do-Not-Touch Engineering Landmines (Traps)

@@ -12,7 +12,7 @@ import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 import anyio
 import uvicorn
@@ -27,6 +27,7 @@ from rag_manager.connectors.anki import AnkiUnavailableError
 from rag_manager.connectors.books import RenderImageMode
 from rag_manager.embedder import OllamaUnavailableError
 from rag_manager.jobs import IngestJobManager, get_power_plan_status, set_power_plan
+from rag_manager.kg_pipeline import KgPipelineManager, KgStageName
 from rag_manager.mcp_server import create_mcp_server
 from rag_manager.service import RagService
 from rag_manager.transcribe import TranscriptionUnavailableError
@@ -122,6 +123,28 @@ class SearchRequest(BaseModel):
     title: str | None = None
     modality: str | None = None
     fts_only: bool = False
+    mode: str = "hybrid"
+    rerank: bool | None = None
+    collection: str | None = None  # accepted for DeepTutor compatibility; index is shared
+
+
+class GraphExtractRequest(BaseModel):
+    passes: list[str] = Field(default_factory=lambda: ["structural"])
+    title: str | None = None
+    xref_id: str | None = None
+    artifact_id: str | None = None
+    limit: int | None = Field(default=None, ge=1)
+    force: bool = False
+    batch_size: int | None = Field(default=None, ge=1, le=512)
+    use_llm: bool = False
+
+
+class GraphSummarizeRequest(BaseModel):
+    artifact_id: str | None = None
+    title: str | None = None
+    limit: int | None = Field(default=None, ge=1)
+    force: bool = False
+    max_sections: int | None = Field(default=None, ge=1, le=500)
 
 
 class IngestBookRequest(BaseModel):
@@ -181,6 +204,16 @@ class EnqueueJobsRequest(BaseModel):
 
 class PowerPlanRequest(BaseModel):
     preset: str = Field(..., min_length=1)
+
+
+class KgStartRequest(BaseModel):
+    stage: KgStageName = "auto"
+    title: str | None = None
+    limit: int | None = Field(default=None, ge=1, le=50000)
+    raptor_model: str | None = None
+    ontology_model: str | None = None
+    force: bool = False
+    auto_pause_for_verify: bool = True
 
 
 def create_app(
@@ -447,9 +480,96 @@ def create_app(
                 title=body.title,
                 modality=body.modality,
                 fts_only=body.fts_only,
+                mode=body.mode,
+                rerank=body.rerank,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/v1/graph/stats")
+    def get_graph_stats() -> dict[str, Any]:
+        return svc.graph_stats()
+
+    @app.post("/v1/graph/extract")
+    def post_graph_extract(body: GraphExtractRequest) -> dict[str, Any]:
+        try:
+            return svc.extract_graph(
+                passes=body.passes,
+                title=body.title,
+                xref_id=body.xref_id,
+                artifact_id=body.artifact_id,
+                limit=body.limit,
+                force=body.force,
+                batch_size=body.batch_size,
+                use_llm=body.use_llm,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/v1/graph/summarize")
+    def post_graph_summarize(body: GraphSummarizeRequest) -> dict[str, Any]:
+        try:
+            return svc.summarize_graph(
+                artifact_id=body.artifact_id,
+                title=body.title,
+                limit=body.limit,
+                force=body.force,
+                max_sections=body.max_sections,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/v1/graph/summaries")
+    def get_graph_summaries(
+        artifact_id: Annotated[str | None, Query()] = None,
+        level: Annotated[int | None, Query(ge=0, le=2)] = None,
+        limit: Annotated[int, Query(ge=1, le=100)] = 50,
+    ) -> dict[str, Any]:
+        nodes = svc.store.get_summary_nodes(artifact_id=artifact_id, level=level, limit=limit)
+        return {"ok": True, "count": len(nodes), "summaries": nodes}
+
+    kg_mgr = KgPipelineManager(svc)
+
+    @app.get("/v1/kg/status")
+    def get_kg_status(
+        include_probes: Annotated[bool, Query()] = True,
+    ) -> dict[str, Any]:
+        return kg_mgr.status(include_probes=include_probes)
+
+    @app.get("/v1/kg/verify")
+    def get_kg_verify(
+        stage: Annotated[Literal["raptor", "summary_ontology"], Query()] = "raptor",
+        sample_size: Annotated[int, Query(ge=1, le=25)] = 5,
+    ) -> dict[str, Any]:
+        return kg_mgr.verify_sample(stage, sample_size=sample_size)
+
+    @app.post("/v1/kg/start")
+    def post_kg_start(body: KgStartRequest) -> dict[str, Any]:
+        return kg_mgr.start(
+            body.stage,
+            title=body.title,
+            limit=body.limit,
+            raptor_model=body.raptor_model,
+            ontology_model=body.ontology_model,
+            force=body.force,
+            auto_pause_for_verify=body.auto_pause_for_verify,
+        )
+
+    @app.post("/v1/kg/pause")
+    def post_kg_pause() -> dict[str, Any]:
+        return kg_mgr.pause()
+
+    @app.post("/v1/kg/resume")
+    def post_kg_resume() -> dict[str, Any]:
+        return kg_mgr.resume()
+
+    @app.post("/v1/kg/cancel")
+    def post_kg_cancel() -> dict[str, Any]:
+        return kg_mgr.cancel()
+
+    @app.post("/v1/kg/approve")
+    def post_kg_approve() -> dict[str, Any]:
+        return kg_mgr.approve()
 
     @app.post("/v1/ingest/book")
     def post_ingest_book(body: IngestBookRequest) -> dict[str, Any]:

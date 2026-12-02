@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -24,9 +25,24 @@ from rag_manager.connectors.pentagram import (
 )
 from rag_manager.db import IndexStore
 from rag_manager.embedder import OllamaMultimodalClient, OllamaUnavailableError
+from rag_manager.graph import (
+    LLM_PASS,
+    STRUCTURAL_PASS,
+    ConceptGraphExtractor,
+    ExtractorConfig,
+    SummarizerConfig,
+    create_llm_client,
+    extract_summary_ontology,
+    personalized_pagerank,
+    summarize_raptor,
+)
 from rag_manager.ingest.pipeline import IngestResult, ingest_book_file
+from rag_manager.reranker import create_reranker
 from rag_manager.transcribe import SUPPORTED_MEDIA_EXTENSIONS, transcribe_media_file
 from rag_manager.xref import ArtifactPayload, SourceApp, slugify
+
+SEARCH_MODES = ("hybrid", "graph", "associative", "summary", "semantic", "keyword")
+GRAPH_PASSES = (STRUCTURAL_PASS, LLM_PASS)
 
 
 class RagService:
@@ -66,6 +82,7 @@ class RagService:
             "version": __version__,
             "ollama": ollama.to_dict(),
             "database": db_stats,
+            "llm": self.config.llm_status(),
             "books_root": str(self.config.books_root) if self.config.books_root else None,
             "obsidian_vault": (
                 str(self.config.obsidian_vault_path) if self.config.obsidian_vault_path else None
@@ -92,35 +109,237 @@ class RagService:
         title: str | None = None,
         modality: str | None = None,
         fts_only: bool = False,
+        mode: str = "hybrid",
+        rerank: bool | None = None,
     ) -> dict[str, Any]:
-        """Run hybrid FTS5 + multimodal vector RRF search."""
+        """Run FTS5/vector RRF search fused with graph, associative, or summary context.
+
+        ``hybrid`` keeps the original ranking and adds graph/PPR enrichment; ``graph``
+        restricts candidates to concept-grounded chunks; ``associative`` uses HippoRAG
+        Personalized PageRank; ``summary`` ranks RAPTOR summary nodes. ``semantic`` and
+        ``keyword`` remain as legacy vector-only/FTS-only aliases.
+        """
         cleaned = query.strip()
         if not cleaned:
             raise ValueError("Query cannot be empty")
+        requested = mode.strip().lower()
+        if requested not in SEARCH_MODES:
+            raise ValueError(f"Unknown search mode '{mode}' (expected: {', '.join(SEARCH_MODES)})")
+        effective = "keyword" if (fts_only and requested == "hybrid") else requested
 
         q_vec: list[float] | None = None
-        mode = "hybrid_rrf"
-        if not fts_only:
+        include_vector = effective not in ("keyword",) and not fts_only
+        if include_vector:
             try:
                 q_vec = self.embedder.embed_text(cleaned, is_query=True)
             except OllamaUnavailableError:
-                mode = "fts5_fallback"
-        else:
-            mode = "fts5_only"
+                q_vec = None
+                include_vector = False
+        include_fts = effective != "semantic" or fts_only
+        if not include_vector and effective in ("semantic",):
+            include_fts = True
 
+        result_mode = {
+            "hybrid": "hybrid_rrf",
+            "graph": "graph_rrf",
+            "associative": "associative_ppr",
+            "summary": "summary_raptor",
+            "semantic": "vector_only",
+            "keyword": "fts5_only",
+        }[effective]
+        if not include_vector and effective not in ("hybrid", "keyword"):
+            result_mode = f"{effective}_fts_fallback"
+        elif not include_vector and effective == "hybrid":
+            result_mode = "fts5_fallback"
+
+        graph = None
+        associative: list[dict[str, Any]] = []
+        summaries: list[dict[str, Any]] = []
+        chunk_filter: list[str] | None = None
+        if effective in ("graph", "associative", "summary"):
+            graph = self.store.graph_context(
+                cleaned, max_hops=2 if effective == "associative" else 1
+            )
+        if effective == "graph":
+            chunk_filter = list(graph.chunk_ids) if graph else []
+        elif effective == "associative":
+            names, edges = self.store.concept_graph_data()
+            seeds = self.store.concept_seed_ids(cleaned, limit=8)
+            associative = personalized_pagerank(names, edges, seeds, top_k=max(top_k, 8))
+            chunk_filter = self.store.chunk_ids_for_concepts(
+                [item["concept_id"] for item in associative]
+            )
+        elif effective == "summary":
+            summaries = self.store.summary_context(cleaned, q_vec, top_k=top_k)
+            chunk_filter = self.store.chunk_ids_for_artifacts(
+                {item["artifact_id"] for item in summaries}
+            )
+
+        use_reranker = self.config.reranker_enabled if rerank is None else rerank
+        candidate_k = max(top_k, self.config.reranker_top_n) if use_reranker else top_k
         hits = self.store.hybrid_search_rrf(
             cleaned,
             q_vec,
-            top_k=top_k,
+            top_k=candidate_k,
             title_filter=title,
             modality=modality,
+            chunk_id_filter=chunk_filter,
+            include_fts=include_fts,
+            include_vector=include_vector,
         )
-        return {
+        reranked = False
+        if use_reranker and hits:
+            reranker = create_reranker(self.config)
+            if reranker is not None:
+                hits = reranker.rerank(cleaned, hits, top_k=top_k)
+                reranked = True
+            else:
+                hits = hits[:top_k]
+        else:
+            hits = hits[:top_k]
+        payload: dict[str, Any] = {
             "ok": True,
-            "mode": mode,
+            "mode": result_mode,
             "query": cleaned,
             "count": len(hits),
+            "reranked": reranked,
             "hits": [h.to_dict() for h in hits],
+        }
+        if graph is not None:
+            payload["graph_context"] = graph.to_dict()
+        if associative:
+            payload["associative_concepts"] = associative
+        if summaries:
+            payload["summaries"] = summaries
+        if effective == "hybrid":
+            enrichment = self.store.graph_context(
+                cleaned, max_concepts=12, max_hops=1, max_chunks=50
+            )
+            if enrichment:
+                payload["graph_context"] = enrichment.to_dict()
+            names, edges = self.store.concept_graph_data()
+            payload["associative_concepts"] = personalized_pagerank(
+                names, edges, self.store.concept_seed_ids(cleaned, limit=6), top_k=5
+            )
+        return payload
+
+    def extract_graph(
+        self,
+        *,
+        passes: Sequence[str] = GRAPH_PASSES,
+        title: str | None = None,
+        xref_id: str | None = None,
+        artifact_id: str | None = None,
+        limit: int | None = None,
+        force: bool = False,
+        batch_size: int | None = None,
+        use_llm: bool = False,
+        progress_cb: Callable[[int, int, str], None] | None = None,
+    ) -> dict[str, Any]:
+        """Extract concepts from already-embedded chunks under the single-writer lock."""
+        selected = list(passes)
+        if use_llm and LLM_PASS not in selected:
+            selected.append(LLM_PASS)
+        llm_client = (
+            create_llm_client(self.config, model_override=self.config.llm_ontology_model or None)
+            if LLM_PASS in selected
+            else None
+        )
+        try:
+            extractor = ConceptGraphExtractor(
+                self.store,
+                llm_client=llm_client,
+                config=ExtractorConfig(
+                    batch_size=max(1, int(batch_size or self.config.embed_batch_size * 8))
+                ),
+            )
+            with self._write_lock:
+                return extractor.extract(
+                    passes=selected,
+                    title=title,
+                    xref_id=xref_id,
+                    artifact_id=artifact_id,
+                    limit=limit,
+                    force=force,
+                    progress_cb=progress_cb,
+                )
+        finally:
+            if llm_client is not None:
+                llm_client.close()
+
+    def summarize_graph(
+        self,
+        *,
+        artifact_id: str | None = None,
+        title: str | None = None,
+        limit: int | None = None,
+        force: bool = False,
+        max_sections: int | None = None,
+        progress_cb: Callable[[int, int, str], None] | None = None,
+    ) -> dict[str, Any]:
+        """Build RAPTOR Section -> Book -> Concept summaries via the cloud LLM."""
+        llm_client = create_llm_client(
+            self.config, model_override=self.config.llm_raptor_model or None
+        )
+        try:
+            config = (
+                SummarizerConfig(max_sections=max(1, max_sections))
+                if max_sections
+                else SummarizerConfig()
+            )
+            with self._write_lock:
+                return summarize_raptor(
+                    self.store,
+                    llm_client,
+                    artifact_id=artifact_id,
+                    title=title,
+                    limit=limit,
+                    force=force,
+                    config=config,
+                    progress_cb=progress_cb,
+                )
+        finally:
+            llm_client.close()
+
+    def extract_summary_ontology(
+        self,
+        *,
+        artifact_id: str | None = None,
+        title: str | None = None,
+        level: int | None = 0,
+        limit: int | None = None,
+        force: bool = False,
+        batch_size: int = 16,
+        strict_relations: bool = True,
+        progress_cb: Callable[[int, int, str], None] | None = None,
+    ) -> dict[str, Any]:
+        """Extract strict Learning-Ontology edges from RAPTOR summary nodes (Summary-First KG)."""
+        llm_client = create_llm_client(
+            self.config, model_override=self.config.llm_ontology_model or None
+        )
+        try:
+            with self._write_lock:
+                return extract_summary_ontology(
+                    self.store,
+                    llm_client,
+                    artifact_id=artifact_id,
+                    title=title,
+                    level=level,
+                    limit=limit,
+                    force=force,
+                    batch_size=batch_size,
+                    strict_relations=strict_relations,
+                    progress_cb=progress_cb,
+                )
+        finally:
+            llm_client.close()
+
+    def graph_stats(self) -> dict[str, Any]:
+        """Return concept-graph counts and the non-secret cloud LLM endpoint status."""
+        return {
+            "ok": True,
+            "graph": self.store.graph_stats(),
+            "llm": self.config.llm_status(),
         }
 
     def ingest_book(

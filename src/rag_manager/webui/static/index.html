@@ -70,6 +70,9 @@
       <button id="tab-btn-search" class="tab-btn" role="tab" aria-selected="false" data-tab="search">
         Hybrid Search &amp; Page Preview
       </button>
+      <button id="tab-btn-kg" class="tab-btn" role="tab" aria-selected="false" data-tab="kg">
+        KG Pipeline (Summary-First)
+      </button>
     </nav>
 
     <section id="tab-books" class="tab-panel active" role="tabpanel" aria-labelledby="tab-btn-books">
@@ -197,6 +200,62 @@
         <div id="search-meta" class="muted search-meta"></div>
         <div id="search-results" class="results-list">
           <p class="muted">Run a query above to search indexed text and diagram pages via SQLite FTS5 + <code>embeddinggemma-2:440m</code> RRF.</p>
+        </div>
+      </section>
+    </section>
+
+    <section id="tab-kg" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-kg" hidden>
+      <section class="panel">
+        <div class="panel-head">
+          <div>
+            <h2>Summary-First KG Pipeline</h2>
+            <p id="kg-status-line" class="muted">Idle — pick models from CLIProxyAPI and run or verify any stage.</p>
+          </div>
+          <div class="queue-actions">
+            <span id="kg-proxy-pill" class="pill pill-neutral">CLIProxyAPI: checking…</span>
+            <span id="kg-sm-pill" class="pill pill-neutral">Server Manager: checking…</span>
+          </div>
+        </div>
+
+        <div class="toolbar">
+          <div class="filters">
+            <select id="kg-raptor-model" aria-label="RAPTOR Model (Budget)"></select>
+            <select id="kg-ontology-model" aria-label="Ontology Model (Smart)"></select>
+            <input id="kg-title-filter" type="text" placeholder="Optional book title filter…" aria-label="KG book title filter" />
+            <input id="kg-limit-input" type="number" min="1" placeholder="Limit chunks/nodes" aria-label="KG limit" />
+          </div>
+        </div>
+
+        <div class="queue-actions" style="margin: 12px 0; flex-wrap: wrap;">
+          <button id="kg-btn-auto" class="btn btn-primary" type="button">Run Auto (Pause to Verify)</button>
+          <button id="kg-btn-s1" class="btn btn-secondary" type="button">Stage 1: Structural ($0)</button>
+          <button id="kg-btn-s3" class="btn btn-secondary" type="button">Stage 3: RAPTOR</button>
+          <button id="kg-btn-s4" class="btn btn-secondary" type="button">Stage 4: Ontology</button>
+          <button id="kg-btn-pause" class="btn btn-ghost" type="button">Pause</button>
+          <button id="kg-btn-resume" class="btn btn-ghost" type="button">Resume</button>
+          <button id="kg-btn-cancel" class="btn btn-danger" type="button">Cancel</button>
+          <button id="kg-btn-approve" class="btn btn-primary" type="button" disabled>Approve &amp; Run Stage 4</button>
+        </div>
+
+        <div id="kg-coverage-line" class="muted" style="margin-bottom: 10px;">Loading coverage…</div>
+        <div class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+          <div id="kg-progress-fill" class="progress-fill" style="width: 0%"></div>
+        </div>
+      </section>
+
+      <section class="panel" style="margin-top: 16px;">
+        <div class="panel-head">
+          <div>
+            <h2>Interactive Verification Gate</h2>
+            <p class="muted">Inspect a random sample of RAPTOR summaries or Learning-Ontology edges before scaling.</p>
+          </div>
+          <div class="queue-actions">
+            <button id="kg-btn-verify-raptor" class="btn btn-secondary" type="button">Verify 5 RAPTOR Summaries</button>
+            <button id="kg-btn-verify-onto" class="btn btn-secondary" type="button">Verify Ontology Edges</button>
+          </div>
+        </div>
+        <div id="kg-verify-output" class="results-list">
+          <p class="muted">Click a verify button above to inspect random samples.</p>
         </div>
       </section>
     </section>

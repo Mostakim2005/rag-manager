@@ -59,7 +59,7 @@ flowchart TB
 | Runtime & Packaging | Python 3.12+ (`uv`) | Single AI-maintainable language for multimodal PDF/image handling, Groq Whisper SDK, MCP SDK, and `cli-hub` parity (no Go↔Python IPC split). |
 | HTTP & MCP Server | FastAPI + Uvicorn + `mcp` | Serves REST + Streamable HTTP `/mcp` cleanly on `127.0.0.1:27130` with Pydantic validation and Host/Origin checks. |
 | CLI Surface | Typer (`--json`) | Matches `cli-anything-obsidian` and `cli-anything-drawio` CLI conventions (`stdout` JSON, `stderr` logs, exit codes `0`/`1`/`2`/`3`). |
-| Storage & Search | SQLite WAL + FTS5 + RAM matrix cache | Single-writer zero-server database combining exact keyword (`FTS5`) and in-memory normalized `float32` cosine scoring via Reciprocal Rank Fusion (`RRF`), invalidated on write/delete. |
+| Storage & Search | SQLite WAL + FTS5 + RAM matrix cache + Stage 2 reranker + Summary-First KG | Single-writer zero-server database combining exact keyword (`FTS5`) and normalized `float32` cosine scoring via Reciprocal Rank Fusion (`RRF`), plus Summary-First KG (`RAPTOR` → `Learning-Ontology` + `LightRAG` → `HippoRAG` PPR) and an active top-40 Stage 2 reranker (`local_lexical` offline boost or HTTP cross-encoder). |
 | Web UI Control Center | FastAPI + Vanilla HTML/CSS/JS | Zero-build loopback UI (`/`) reusing `%LOCALAPPDATA%\SharedLibraries\m3-tokens` design tokens and ephemeral `ui_token` auth, wrap-ready for a future Electron shell. |
 | Multimodal Embeddings | Ollama `embeddinggemma-2:440m` (`:11434`) | Embeds both text chunks and rendered PDF/diagram/whiteboard images in one shared vector space (`embeddinggemma-2:270m` optional text fallback). |
 | Audio Transcription | Groq Whisper v3 + `ffmpeg.exe` | Chunks long audio/video with `%USERPROFILE%\.local\bin\ffmpeg.exe` and transcribes fast via Groq LPU (`whisper-large-v3`). |
@@ -172,6 +172,25 @@ flowchart LR
   * `src/rag_manager/xref.py :: make_book_xref_id`
   * `src/rag_manager/mcp_server.py :: create_mcp_server`
   * `src/rag_manager/cli.py :: app`
+
+### [SUBSYSTEM: Centralized-Concept-Graph-And-HippoRAG-Retrieval] | Aliases: lightrag, learning ontology, hipporag, pagerank, raptor, associative, summary, mcp
+> **1-Line Summary:** Incremental concept extraction over already-embedded SQLite chunks feeds Learning-Ontology edges, NetworkX Personalized PageRank associative recall, and optional RAPTOR `Section -> Book -> Concept` summaries into `hybrid|graph|associative|summary` retrieval shared by CLI, REST `/retrieve`, and `/mcp`.
+* **Plain-English Walkthrough:** `ConceptGraphExtractor` reads only `artifacts` + `chunks` from the WAL DB, skips chunks whose `(chunk_id, content_hash, pass)` is already in `concept_extraction_state`, and commits bounded batches of concepts/edges/mentions. The zero-LLM structural pass handles headings/TOC/`[[wikilinks]]`/Anki fronts; the opt-in cloud LLM pass emits `PREREQUISITE_OF`/`DERIVED_FROM`/`ANALOGY_OF`/`CONTRASTS_WITH`/`SPECIAL_CASE_OF`/`APPLIES_TO` edges. `personalized_pagerank` seeds from query-matched concepts and returns associative concept paths; `summary_raptor` builds three summary levels from existing embeddinggemma vectors. Graph mode restricts RRF to grounded chunks; hybrid keeps its original ranking and attaches graph/PPR enrichment, so DeepTutor's `RagManagerPipeline` needs only `mode=` to opt in.
+* **Code Anchors:**
+  * `src/rag_manager/db.py :: IndexStore`
+  * `src/rag_manager/db.py :: IndexStore.graph_context`
+  * `src/rag_manager/db.py :: IndexStore.summary_context`
+  * `src/rag_manager/db.py :: IndexStore.concept_graph_data`
+  * `src/rag_manager/graph.py :: ConceptGraphExtractor`
+  * `src/rag_manager/graph.py :: extract_structural`
+  * `src/rag_manager/graph.py :: personalized_pagerank`
+  * `src/rag_manager/graph.py :: summarize_raptor`
+  * `src/rag_manager/service.py :: RagService.search`
+  * `src/rag_manager/service.py :: RagService.extract_graph`
+  * `src/rag_manager/service.py :: RagService.summarize_graph`
+  * `src/rag_manager/server.py :: create_app`
+  * `src/rag_manager/cli.py :: graph_app`
+  * `src/rag_manager/mcp_server.py :: create_mcp_server`
 
 ## 4. Recipes: How to Add New Things Safely
 * **To add a new Pentagram source connector:**

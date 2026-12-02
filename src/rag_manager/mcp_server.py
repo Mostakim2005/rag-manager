@@ -38,7 +38,10 @@ def create_mcp_server(service: RagService) -> MCPServer:
 
     @mcp.tool(
         name="rag_search",
-        description="Run hybrid FTS5 + multimodal vector RRF search across books and notes.",
+        description=(
+            "Search books/notes: mode hybrid | graph | associative (HippoRAG PPR) | "
+            "summary (RAPTOR), with FTS5 + vector RRF grounding and xref provenance."
+        ),
     )
     def rag_search(
         query: str,
@@ -46,6 +49,7 @@ def create_mcp_server(service: RagService) -> MCPServer:
         title: str | None = None,
         modality: str | None = None,
         fts_only: bool = False,
+        mode: str = "hybrid",
     ) -> dict[str, Any]:
         return service.search(
             query,
@@ -53,7 +57,59 @@ def create_mcp_server(service: RagService) -> MCPServer:
             title=title,
             modality=modality,
             fts_only=fts_only,
+            mode=mode,
         )
+
+    @mcp.tool(
+        name="rag_graph_extract",
+        description=(
+            "Extract a LightRAG-style concept graph from chunks already in SQLite "
+            "(zero-LLM structural pass; opt-in cloud LLM pass, resumable by chunk hash)."
+        ),
+    )
+    def rag_graph_extract(
+        passes: str = "structural",
+        title: str | None = None,
+        xref_id: str | None = None,
+        limit: int | None = None,
+        force: bool = False,
+        use_llm: bool = False,
+    ) -> dict[str, Any]:
+        selected = [p.strip() for p in passes.split(",") if p.strip()]
+        return service.extract_graph(
+            passes=selected or ["structural"],
+            title=title,
+            xref_id=xref_id,
+            limit=limit,
+            force=force,
+            use_llm=use_llm,
+        )
+
+    @mcp.tool(
+        name="rag_graph_summarize",
+        description="Build optional RAPTOR Section -> Book -> Concept summary nodes via cloud LLM.",
+    )
+    def rag_graph_summarize(
+        artifact_id: str | None = None,
+        title: str | None = None,
+        limit: int | None = None,
+        max_sections: int | None = None,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        return service.summarize_graph(
+            artifact_id=artifact_id,
+            title=title,
+            limit=limit,
+            max_sections=max_sections,
+            force=force,
+        )
+
+    @mcp.tool(
+        name="rag_graph_stats",
+        description="Count concepts, edges, mentions, summaries, and chunks (no secret values).",
+    )
+    def rag_graph_stats() -> dict[str, Any]:
+        return service.graph_stats()
 
     @mcp.tool(
         name="rag_ingest_book",
