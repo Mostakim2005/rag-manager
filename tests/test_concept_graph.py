@@ -839,3 +839,29 @@ def test_stage_dependency_tracker_and_prerequisite_gate(tmp_path: Path) -> None:
         assert books2[0]["next_stage"] == "stage_3_raptor"
     finally:
         svc.close()
+
+
+def test_raptor_uniform_density_scales_with_book_size() -> None:
+    from rag_manager.db import GraphChunk
+    from rag_manager.graph import _group_chunks_for_raptor
+
+    def _make_pdf(aid: str, pages: int, chars_per_page: int) -> list[GraphChunk]:
+        return [
+            GraphChunk(
+                chunk_id=f"{aid}_{i}",
+                artifact_id=aid,
+                xref_id=f"xref_{aid}",
+                title=aid,
+                chapter=f"Page {i}",
+                text_content="x" * chars_per_page,
+                content_hash=f"h{i}",
+            )
+            for i in range(1, pages + 1)
+        ]
+
+    small = _group_chunks_for_raptor(_make_pdf("small", 20, 2000))  # 40k chars -> ~2 sections
+    large = _group_chunks_for_raptor(_make_pdf("large", 200, 2000))  # 400k chars -> ~17 sections
+    assert 1 <= len(small) <= 4
+    assert 12 <= len(large) <= 22
+    assert len(large) > len(small) * 4
+    assert large[-1][0][1].endswith("-200")

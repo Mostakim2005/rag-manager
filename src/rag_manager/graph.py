@@ -819,15 +819,19 @@ _PAGE_CHAPTER_RE = re.compile(r"^Page\s+(\d+)$", re.IGNORECASE)
 
 
 def _group_chunks_for_raptor(
-    chunks: Sequence[GraphChunk], *, max_sections_per_book: int = 24
+    chunks: Sequence[GraphChunk],
+    *,
+    max_sections_per_book: int = 80,
+    target_chars_per_section: int = 24_000,
 ) -> list[tuple[tuple[str, str], list[GraphChunk]]]:
-    """Group chunks into full-book sections (bucketing per-page PDF labels into windows)."""
+    """Group chunks into uniform-density sections (small books -> fewer, big books -> more)."""
     by_artifact: dict[str, list[GraphChunk]] = defaultdict(list)
     for chunk in chunks:
         by_artifact[chunk.artifact_id].append(chunk)
 
     grouped: list[tuple[tuple[str, str], list[GraphChunk]]] = []
     cap = max(1, max_sections_per_book)
+    base_target = max(1_000, target_chars_per_section)
     for aid, items in sorted(by_artifact.items()):
         page_pairs: list[tuple[int, GraphChunk]] = []
         for c in items:
@@ -835,28 +839,42 @@ def _group_chunks_for_raptor(
             if m:
                 page_pairs.append((int(m.group(1)), c))
 
-        # If >=70% of chunks use generic "Page N" labels, bucket into balanced full-book windows.
+        # If >=70% of chunks use generic "Page N" labels, group by uniform character density.
         if page_pairs and len(page_pairs) >= int(len(items) * 0.7):
-            page_pairs.sort(key=lambda pair: pair[0])
-            unique_pages = sorted({p for p, _ in page_pairs})
-            if len(unique_pages) <= cap:
-                by_page: dict[int, list[GraphChunk]] = defaultdict(list)
-                for p, c in page_pairs:
-                    by_page[p].append(c)
-                for p in unique_pages:
-                    grouped.append(((aid, f"Page {p}"), by_page[p]))
-            else:
-                window_size = max(1, (len(unique_pages) + cap - 1) // cap)
-                for start_idx in range(0, len(unique_pages), window_size):
-                    win_pages = unique_pages[start_idx : start_idx + window_size]
-                    win_set = set(win_pages)
-                    win_chunks = [c for p, c in page_pairs if p in win_set]
+            by_page: dict[int, list[GraphChunk]] = defaultdict(list)
+            for p, c in page_pairs:
+                by_page[p].append(c)
+            unique_pages = sorted(by_page)
+            total_chars = sum(len(c.text_content) for _, c in page_pairs)
+            effective_target = max(base_target, (total_chars + cap - 1) // cap)
+
+            cur_pages: list[int] = []
+            cur_chunks: list[GraphChunk] = []
+            cur_chars = 0
+
+            for p in unique_pages:
+                p_chunks = by_page[p]
+                p_chars = sum(len(c.text_content) for c in p_chunks)
+                if cur_pages and (cur_chars + p_chars) > effective_target:
                     label = (
-                        f"Pages {win_pages[0]}-{win_pages[-1]}"
-                        if len(win_pages) > 1
-                        else f"Page {win_pages[0]}"
+                        f"Pages {cur_pages[0]}-{cur_pages[-1]}"
+                        if len(cur_pages) > 1
+                        else f"Page {cur_pages[0]}"
                     )
-                    grouped.append(((aid, label), win_chunks))
+                    grouped.append(((aid, label), list(cur_chunks)))
+                    cur_pages.clear()
+                    cur_chunks.clear()
+                    cur_chars = 0
+                cur_pages.append(p)
+                cur_chunks.extend(p_chunks)
+                cur_chars += p_chars
+            if cur_pages:
+                label = (
+                    f"Pages {cur_pages[0]}-{cur_pages[-1]}"
+                    if len(cur_pages) > 1
+                    else f"Page {cur_pages[0]}"
+                )
+                grouped.append(((aid, label), list(cur_chunks)))
         else:
             by_chapter: dict[str, list[GraphChunk]] = defaultdict(list)
             for c in items:
@@ -897,7 +915,7 @@ def summarize_raptor(
         }
 
     sections = _group_chunks_for_raptor(
-        chunks, max_sections_per_book=min(settings.max_sections, 24)
+        chunks, max_sections_per_book=max(settings.max_sections, 80)
     )
     if section_filter:
         wanted = {s.strip() for s in section_filter if s.strip()}
@@ -1194,7 +1212,7 @@ def build_harness_prompt(
         chunks = store.iter_graph_chunks(artifact_id=artifact_id, include_embeddings=False)
         if not chunks:
             raise ValueError(f"No text chunks found for artifact '{artifact_id}'")
-        sections = _group_chunks_for_raptor(chunks, max_sections_per_book=24)
+        sections = _group_chunks_for_raptor(chunks, max_sections_per_book=80)
         if section_titles:
             wanted = {s.strip() for s in section_titles if s.strip()}
             sections = [item for item in sections if item[0][1] in wanted]

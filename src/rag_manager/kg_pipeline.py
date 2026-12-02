@@ -307,7 +307,7 @@ class KgPipelineManager:
         chunks = store.iter_graph_chunks(artifact_id=artifact_id, include_embeddings=False)
         existing_sums = store.get_summary_node_ids()
         onto_done = store.get_summary_extracted_hashes("summary_ontology")
-        sections = _group_chunks_for_raptor(chunks, max_sections_per_book=24) if chunks else []
+        sections = _group_chunks_for_raptor(chunks, max_sections_per_book=80) if chunks else []
         section_rows = []
         for (aid, sec_title), items in sections:
             sec_id = f"sum_{hashlib.sha256(f'{aid}|{sec_title}'.encode()).hexdigest()[:16]}"

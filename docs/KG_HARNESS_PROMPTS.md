@@ -13,7 +13,7 @@ HARNESS = "deepseek-harness"         # slug-case: e.g. "deepseek-harness" | "ope
 MODEL = "deepseek-v4.1-flash"        # slug-case model label
 EFFORT = "high"                      # "none" | "low" | "medium" | "high"
 BOOKS_PER_RUN = 5                    # Number of books to process in this session (e.g. 5, 10, or 95 for all)
-MAX_SECTIONS = 24                    # 24 = full book
+MAX_SECTIONS = 80                    # uniform density (~6-8 small books, ~15-25 medium, ~40-75 large)
 === END EDIT BLOCK ===
 
 Work inside C:\Users\kazir\Documents\Agentic Harness\RAG Manager.
