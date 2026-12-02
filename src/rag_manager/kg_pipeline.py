@@ -221,6 +221,7 @@ class KgPipelineManager:
         with store.connect(read_only=True) as conn:
             has_sum = store._has_table(conn, "summary_nodes")
             has_st = store._has_table(conn, "summary_extraction_state")
+            has_ces = store._has_table(conn, "concept_extraction_state")
             rows = conn.execute(
                 """
                 SELECT a.artifact_id, a.title,
@@ -232,6 +233,17 @@ class KgPipelineManager:
                 ORDER BY a.title COLLATE NOCASE
                 """
             ).fetchall()
+            struct_arts: set[str] = set()
+            if has_ces:
+                for r in conn.execute(
+                    """
+                    SELECT DISTINCT c.artifact_id
+                    FROM chunks c
+                    JOIN concept_extraction_state s ON s.chunk_id = c.chunk_id
+                    WHERE s.pass_name = 'structural'
+                    """
+                ).fetchall():
+                    struct_arts.add(str(r["artifact_id"]))
             raptor_by_art: dict[str, int] = {}
             onto_by_art: dict[str, int] = {}
             if has_sum:
@@ -251,16 +263,43 @@ class KgPipelineManager:
                     """
                 ).fetchall():
                     onto_by_art[str(r["artifact_id"])] = int(r["cnt"])
-            return [
-                {
-                    "artifact_id": str(r["artifact_id"]),
-                    "title": str(r["title"]),
-                    "text_chunks": int(r["text_chunks"] or 0),
-                    "raptor_nodes": raptor_by_art.get(str(r["artifact_id"]), 0),
-                    "ontology_done": onto_by_art.get(str(r["artifact_id"]), 0),
-                }
-                for r in rows
-            ]
+            out: list[dict[str, Any]] = []
+            for r in rows:
+                aid = str(r["artifact_id"])
+                txt = int(r["text_chunks"] or 0)
+                s0 = txt > 0
+                s1 = aid in struct_arts
+                raptor_n = raptor_by_art.get(aid, 0)
+                onto_n = onto_by_art.get(aid, 0)
+                s3 = raptor_n > 0
+                s4 = onto_n > 0
+                if not s1:
+                    nxt = "stage_1_structural"
+                elif not s3:
+                    nxt = "stage_3_raptor"
+                elif not s4:
+                    nxt = "stage_4_ontology"
+                else:
+                    nxt = "complete"
+                out.append(
+                    {
+                        "artifact_id": aid,
+                        "title": str(r["title"]),
+                        "text_chunks": txt,
+                        "raptor_nodes": raptor_n,
+                        "ontology_done": onto_n,
+                        "stages": {
+                            "s0_embedded": s0,
+                            "s1_structural": s1,
+                            "s2_reranker_ready": s0,
+                            "s3_raptor": s3,
+                            "s4_ontology": s4,
+                            "s5_hipporag_ready": s1 or s4,
+                        },
+                        "next_stage": nxt,
+                    }
+                )
+            return out
 
     def list_sections(self, artifact_id: str) -> dict[str, Any]:
         """List a book's RAPTOR section windows and existing summary_nodes for surgical picking."""
@@ -426,6 +465,19 @@ class KgPipelineManager:
                     "error": "KG pipeline is already running",
                     "state": self._state,
                 }
+            if stage == "summary_ontology" and artifact_id:
+                existing_l0 = self.service.store.iter_summary_nodes(
+                    artifact_id=artifact_id, level=0, limit=1
+                )
+                if not existing_l0:
+                    return {
+                        "ok": False,
+                        "error": (
+                            "Stage 4 (Learning-Ontology) requires Stage 3 (RAPTOR) "
+                            "first for this book."
+                        ),
+                        "state": self._state,
+                    }
             if raptor_model:
                 self._raptor_model = raptor_model.strip()
                 self.service.config.llm_raptor_model = self._raptor_model

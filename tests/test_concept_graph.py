@@ -808,3 +808,34 @@ def test_effort_level_harness_cli_and_copy_prompt(
             assert "Ohm's Law" in r_prompt.json()["prompt"]
     finally:
         svc.close()
+
+
+def test_stage_dependency_tracker_and_prerequisite_gate(tmp_path: Path) -> None:
+    from rag_manager.kg_pipeline import KgPipelineManager
+
+    svc = _make_service(tmp_path)
+    try:
+        art_id, _ = _seed_artifact(svc.store, ["# Chapter 1: Ohm's Law\nV = I * R."])
+        mgr = KgPipelineManager(svc)
+
+        books = mgr.list_books()
+        assert len(books) == 1
+        assert books[0]["stages"]["s0_embedded"] is True
+        assert books[0]["stages"]["s1_structural"] is False
+        assert books[0]["stages"]["s2_reranker_ready"] is True
+        assert books[0]["stages"]["s3_raptor"] is False
+        assert books[0]["next_stage"] == "stage_1_structural"
+
+        # Stage 4 must be blocked if Stage 3 RAPTOR has not been run yet
+        blocked = mgr.start("summary_ontology", artifact_id=art_id)
+        assert blocked["ok"] is False
+        assert "requires Stage 3" in blocked["error"]
+
+        # After Stage 1 structural runs, next_stage advances to stage_3_raptor & s5 is ready
+        svc.extract_graph(passes=[STRUCTURAL_PASS], artifact_id=art_id)
+        books2 = mgr.list_books()
+        assert books2[0]["stages"]["s1_structural"] is True
+        assert books2[0]["stages"]["s5_hipporag_ready"] is True
+        assert books2[0]["next_stage"] == "stage_3_raptor"
+    finally:
+        svc.close()

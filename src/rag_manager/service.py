@@ -376,7 +376,7 @@ class RagService:
         """Ingest or skip a PDF/EPUB book under the single-writer lock."""
         with self._write_lock:
             if profile is not None:
-                return ingest_book_file(
+                result = ingest_book_file(
                     file_path,
                     store=self.store,
                     embedder=self.embedder,
@@ -388,21 +388,28 @@ class RagService:
                     force=force,
                     backfill_images=backfill_images,
                 )
-            return ingest_book_file(
-                file_path,
-                store=self.store,
-                embedder=self.embedder,
-                cache_dir=self.config.cache_dir,
-                render_images=render_images,
-                max_image_pages=max_image_pages,
-                max_pages=max_pages,
-                profile=self.config.thermal_profile,
-                batch_size=self.config.embed_batch_size,
-                delay_ms=self.embedder.delay_ms,
-                image_delay_ms=self.embedder.image_delay_ms,
-                force=force,
-                backfill_images=backfill_images,
-            )
+            else:
+                result = ingest_book_file(
+                    file_path,
+                    store=self.store,
+                    embedder=self.embedder,
+                    cache_dir=self.config.cache_dir,
+                    render_images=render_images,
+                    max_image_pages=max_image_pages,
+                    max_pages=max_pages,
+                    profile=self.config.thermal_profile,
+                    batch_size=self.config.embed_batch_size,
+                    delay_ms=self.embedder.delay_ms,
+                    image_delay_ms=self.embedder.image_delay_ms,
+                    force=force,
+                    backfill_images=backfill_images,
+                )
+            if result.status == "indexed" and result.artifact_id:
+                ConceptGraphExtractor(self.store).extract(
+                    passes=[STRUCTURAL_PASS],
+                    artifact_id=result.artifact_id,
+                )
+            return result
 
     def _extract_event_payload(
         self,
