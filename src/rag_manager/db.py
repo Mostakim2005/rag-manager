@@ -263,6 +263,8 @@ class ExtractionStateRecord:
     chunk_id: str
     content_hash: str
     pass_name: str
+    model_name: str = ""
+    effort: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -276,6 +278,8 @@ class SummaryNodeRecord:
     summary_text: str
     parent_id: str | None = None
     embedding_blob: bytes | None = None
+    model_name: str = ""
+    effort: str = ""
 
 
 @dataclass(slots=True)
@@ -1224,6 +1228,17 @@ class IndexStore:
             ).fetchall()
             return {str(r["summary_id"]): str(r["content_hash"]) for r in rows}
 
+    def _ensure_provenance_columns(self, conn: sqlite3.Connection) -> None:
+        """Idempotently add model_name and effort columns for KG model provenance."""
+        for table in ("summary_nodes", "summary_extraction_state"):
+            if not self._has_table(conn, table):
+                continue
+            cols = {str(r[1]) for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+            if "model_name" not in cols:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN model_name TEXT NOT NULL DEFAULT ''")
+            if "effort" not in cols:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN effort TEXT NOT NULL DEFAULT ''")
+
     def record_summary_extraction_state(self, states: Collection[ExtractionStateRecord]) -> None:
         """Persist resumable state rows for Summary-First ontology passes."""
         if not states:
@@ -1231,16 +1246,22 @@ class IndexStore:
         now = datetime.now(UTC).isoformat()
         with self.connect(read_only=False) as conn:
             conn.executescript(_SCHEMA_SQL)
+            self._ensure_provenance_columns(conn)
             conn.executemany(
                 """
                 INSERT INTO summary_extraction_state
-                    (summary_id, content_hash, pass_name, extracted_at)
-                VALUES (?, ?, ?, ?)
+                    (summary_id, content_hash, pass_name, extracted_at, model_name, effort)
+                VALUES (?, ?, ?, ?, ?, ?)
                 ON CONFLICT(summary_id, pass_name) DO UPDATE SET
                     content_hash = excluded.content_hash,
-                    extracted_at = excluded.extracted_at
+                    extracted_at = excluded.extracted_at,
+                    model_name = excluded.model_name,
+                    effort = excluded.effort
                 """,
-                [(s.chunk_id, s.content_hash, s.pass_name, now) for s in states],
+                [
+                    (s.chunk_id, s.content_hash, s.pass_name, now, s.model_name, s.effort)
+                    for s in states
+                ],
             )
 
     def iter_summary_nodes(
@@ -1306,18 +1327,22 @@ class IndexStore:
             return
         with self.connect(read_only=False) as conn:
             conn.executescript(_SCHEMA_SQL)
+            self._ensure_provenance_columns(conn)
             conn.executemany(
                 """
                 INSERT INTO summary_nodes
-                    (summary_id, artifact_id, level, parent_id, title, summary_text, embedding_blob)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                    (summary_id, artifact_id, level, parent_id, title, summary_text,
+                     embedding_blob, model_name, effort)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(summary_id) DO UPDATE SET
                     level = excluded.level,
                     parent_id = excluded.parent_id,
                     title = excluded.title,
                     summary_text = excluded.summary_text,
                     embedding_blob = COALESCE(summary_nodes.embedding_blob,
-                                              excluded.embedding_blob)
+                                              excluded.embedding_blob),
+                    model_name = excluded.model_name,
+                    effort = excluded.effort
                 """,
                 [
                     (
@@ -1328,6 +1353,8 @@ class IndexStore:
                         n.title,
                         n.summary_text,
                         n.embedding_blob,
+                        n.model_name,
+                        n.effort,
                     )
                     # Parents (higher levels) must exist before children reference them.
                     for n in sorted(nodes, key=lambda node: node.level, reverse=True)

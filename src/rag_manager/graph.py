@@ -908,6 +908,8 @@ def summarize_raptor(
     errors: list[dict[str, str]] = []
     skipped = 0
 
+    used_model = str(getattr(llm_client, "model", "") or "")
+    used_effort = str(getattr(llm_client, "reasoning_effort", "") or "")
     for idx, ((aid, section_title), items) in enumerate(sections, start=1):
         if pause_check is not None:
             pause_check()
@@ -930,6 +932,8 @@ def summarize_raptor(
             title=section_title,
             summary_text=summary,
             embedding_blob=_mean_embedding([c.embedding for c in items if c.embedding]),
+            model_name=used_model,
+            effort=used_effort,
         )
         records.append(node)
         children[book_id].append(node)
@@ -1148,7 +1152,13 @@ def extract_summary_ontology(
             )
 
         state_batch.append(
-            ExtractionStateRecord(node.summary_id, summary_hash, SUMMARY_ONTOLOGY_PASS)
+            ExtractionStateRecord(
+                node.summary_id,
+                summary_hash,
+                SUMMARY_ONTOLOGY_PASS,
+                model_name=str(getattr(llm_client, "model", "") or ""),
+                effort=str(getattr(llm_client, "reasoning_effort", "") or ""),
+            )
         )
         if len(state_batch) >= max(1, batch_size):
             flush()

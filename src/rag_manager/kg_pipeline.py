@@ -321,11 +321,17 @@ class KgPipelineManager:
             if stage == "raptor":
                 if not store._has_table(conn, "summary_nodes"):
                     return {"ok": True, "stage": stage, "samples": [], "health": {}}
+                cols = {
+                    str(r[1]) for r in conn.execute("PRAGMA table_info(summary_nodes)").fetchall()
+                }
+                model_sel = "s.model_name" if "model_name" in cols else "'' AS model_name"
+                effort_sel = "s.effort" if "effort" in cols else "'' AS effort"
                 rows = conn.execute(
-                    """
+                    f"""
                     SELECT s.summary_id, s.level, COALESCE(a.title, s.artifact_id) AS book_title,
                            s.title AS section_title, s.summary_text,
-                           CASE WHEN s.embedding_blob IS NOT NULL THEN 1 ELSE 0 END AS has_emb
+                           CASE WHEN s.embedding_blob IS NOT NULL THEN 1 ELSE 0 END AS has_emb,
+                           {model_sel}, {effort_sel}
                     FROM summary_nodes s
                     LEFT JOIN artifacts a ON a.artifact_id = s.artifact_id
                     """
@@ -347,6 +353,8 @@ class KgPipelineManager:
                             "level": int(r["level"]),
                             "book_title": str(r["book_title"]),
                             "section_title": str(r["section_title"]),
+                            "model_name": str(r["model_name"] or ""),
+                            "effort": str(r["effort"] or ""),
                             "snippet": str(r["summary_text"]).replace("\n", " ")[:320],
                             "chars": len(str(r["summary_text"])),
                             "has_embedding": bool(r["has_emb"]),
