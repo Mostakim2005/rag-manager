@@ -9,6 +9,8 @@ from pathlib import Path
 from typing import Any, Literal
 
 ThermalProfileName = Literal["cool", "balanced"]
+EffortLevel = Literal["none", "low", "medium", "high"]
+KgRouteName = Literal["cliproxy", "harness"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -141,6 +143,11 @@ class RagConfig:
     llm_model: str = "gemini-3-flash"
     llm_raptor_model: str = ""
     llm_ontology_model: str = ""
+    llm_raptor_effort: EffortLevel = "low"
+    llm_ontology_effort: EffortLevel = "high"
+    llm_raptor_route: KgRouteName = "cliproxy"
+    llm_ontology_route: KgRouteName = "cliproxy"
+    harness_cmd: str = ""
     llm_api_key: str = ""
     llm_timeout_seconds: float = 60.0
     llm_max_chars_per_chunk: int = 4000
@@ -238,6 +245,15 @@ class RagConfig:
         llm_model = os.environ.get("RAG_MANAGER_LLM_MODEL", "gemini-3-flash")
         llm_raptor_model = os.environ.get("RAG_MANAGER_RAPTOR_MODEL", "").strip()
         llm_ontology_model = os.environ.get("RAG_MANAGER_ONTOLOGY_MODEL", "").strip()
+        raptor_eff_raw = os.environ.get("RAG_MANAGER_RAPTOR_EFFORT", "low").strip().lower()
+        llm_raptor_effort: EffortLevel = (
+            raptor_eff_raw if raptor_eff_raw in ("none", "low", "medium", "high") else "low"  # type: ignore[assignment]
+        )
+        onto_eff_raw = os.environ.get("RAG_MANAGER_ONTOLOGY_EFFORT", "high").strip().lower()
+        llm_ontology_effort: EffortLevel = (
+            onto_eff_raw if onto_eff_raw in ("none", "low", "medium", "high") else "high"  # type: ignore[assignment]
+        )
+        harness_cmd = os.environ.get("RAG_MANAGER_HARNESS_CMD", "").strip()
         secret_tokens = load_ecosystem_secrets()
         llm_api_key = (
             os.environ.get("RAG_MANAGER_LLM_API_KEY")
@@ -311,6 +327,9 @@ class RagConfig:
             llm_model=llm_model,
             llm_raptor_model=llm_raptor_model,
             llm_ontology_model=llm_ontology_model,
+            llm_raptor_effort=llm_raptor_effort,
+            llm_ontology_effort=llm_ontology_effort,
+            harness_cmd=harness_cmd,
             llm_api_key=llm_api_key,
             llm_timeout_seconds=llm_timeout,
             llm_max_chars_per_chunk=llm_max_chars,

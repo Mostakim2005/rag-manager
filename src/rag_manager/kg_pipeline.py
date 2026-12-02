@@ -2,15 +2,23 @@
 
 from __future__ import annotations
 
+import hashlib
 import random
 import threading
 import time
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import Any, Literal
 
 import httpx
 
-from rag_manager.graph import LEARNING_RELATIONS, STRUCTURAL_PASS
+from rag_manager.graph import (
+    LEARNING_RELATIONS,
+    STRUCTURAL_PASS,
+    _group_chunks_for_raptor,
+    build_harness_prompt,
+    detect_local_harnesses,
+)
 from rag_manager.service import RagService
 
 KgStageName = Literal["structural", "raptor", "summary_ontology", "auto"]
@@ -40,6 +48,14 @@ class KgPipelineManager:
         self._current_item: str = ""
         self._raptor_model: str = service.config.llm_raptor_model or service.config.llm_model
         self._ontology_model: str = service.config.llm_ontology_model or service.config.llm_model
+        self._raptor_effort: str = service.config.llm_raptor_effort
+        self._ontology_effort: str = service.config.llm_ontology_effort
+        self._raptor_route: str = service.config.llm_raptor_route
+        self._ontology_route: str = service.config.llm_ontology_route
+        self._harness_cmd: str = service.config.harness_cmd
+        self._pending_artifact_id: str | None = None
+        self._pending_section_titles: list[str] | None = None
+        self._pending_summary_ids: list[str] | None = None
         self._pending_title: str | None = None
         self._pending_limit: int | None = None
         self._pending_force: bool = False
@@ -181,6 +197,11 @@ class KgPipelineManager:
                 "current_item": self._current_item,
                 "raptor_model": self._raptor_model,
                 "ontology_model": self._ontology_model,
+                "raptor_effort": self._raptor_effort,
+                "ontology_effort": self._ontology_effort,
+                "raptor_route": self._raptor_route,
+                "ontology_route": self._ontology_route,
+                "harness_cmd": self._harness_cmd,
                 "last_result": self._last_result,
                 "error": self._error,
                 "updated_at": self._updated_at,
@@ -189,7 +210,100 @@ class KgPipelineManager:
         if include_probes:
             snap["cli_proxy"] = self.list_proxy_models()
             snap["server_manager"] = self.server_manager_health()
+            snap["detected_harnesses"] = detect_local_harnesses()
         return snap
+
+    def list_books(self) -> list[dict[str, Any]]:
+        """List embedded books with their RAPTOR & Ontology completion counts."""
+        store = self.service.store
+        if not store.db_path.exists():
+            return []
+        with store.connect(read_only=True) as conn:
+            has_sum = store._has_table(conn, "summary_nodes")
+            has_st = store._has_table(conn, "summary_extraction_state")
+            rows = conn.execute(
+                """
+                SELECT a.artifact_id, a.title,
+                       SUM(CASE WHEN c.modality = 'text' THEN 1 ELSE 0 END) AS text_chunks
+                FROM artifacts a
+                LEFT JOIN chunks c ON c.artifact_id = a.artifact_id
+                WHERE a.source_app = 'books'
+                GROUP BY a.artifact_id
+                ORDER BY a.title COLLATE NOCASE
+                """
+            ).fetchall()
+            raptor_by_art: dict[str, int] = {}
+            onto_by_art: dict[str, int] = {}
+            if has_sum:
+                for r in conn.execute(
+                    "SELECT artifact_id, COUNT(*) AS cnt FROM summary_nodes "
+                    "WHERE level = 0 GROUP BY artifact_id"
+                ).fetchall():
+                    raptor_by_art[str(r["artifact_id"])] = int(r["cnt"])
+            if has_sum and has_st:
+                for r in conn.execute(
+                    """
+                    SELECT s.artifact_id, COUNT(*) AS cnt
+                    FROM summary_nodes s
+                    JOIN summary_extraction_state st ON st.summary_id = s.summary_id
+                    WHERE st.pass_name = 'summary_ontology'
+                    GROUP BY s.artifact_id
+                    """
+                ).fetchall():
+                    onto_by_art[str(r["artifact_id"])] = int(r["cnt"])
+            return [
+                {
+                    "artifact_id": str(r["artifact_id"]),
+                    "title": str(r["title"]),
+                    "text_chunks": int(r["text_chunks"] or 0),
+                    "raptor_nodes": raptor_by_art.get(str(r["artifact_id"]), 0),
+                    "ontology_done": onto_by_art.get(str(r["artifact_id"]), 0),
+                }
+                for r in rows
+            ]
+
+    def list_sections(self, artifact_id: str) -> dict[str, Any]:
+        """List a book's RAPTOR section windows and existing summary_nodes for surgical picking."""
+        store = self.service.store
+        chunks = store.iter_graph_chunks(artifact_id=artifact_id, include_embeddings=False)
+        existing_sums = store.get_summary_node_ids()
+        onto_done = store.get_summary_extracted_hashes("summary_ontology")
+        sections = _group_chunks_for_raptor(chunks, max_sections_per_book=24) if chunks else []
+        section_rows = []
+        for (aid, sec_title), items in sections:
+            sec_id = f"sum_{hashlib.sha256(f'{aid}|{sec_title}'.encode()).hexdigest()[:16]}"
+            section_rows.append(
+                {
+                    "section_title": sec_title,
+                    "summary_id": sec_id,
+                    "chunks": len(items),
+                    "summarized": sec_id in existing_sums,
+                    "ontologized": sec_id in onto_done,
+                }
+            )
+        return {
+            "ok": True,
+            "artifact_id": artifact_id,
+            "title": chunks[0].title if chunks else artifact_id,
+            "sections": section_rows,
+        }
+
+    def build_prompt(
+        self,
+        *,
+        stage: Literal["raptor", "summary_ontology"],
+        artifact_id: str,
+        section_titles: Sequence[str] | None = None,
+        summary_ids: Sequence[str] | None = None,
+    ) -> dict[str, Any]:
+        """Generate a ready-to-paste prompt for an external agent harness."""
+        return build_harness_prompt(
+            self.service.store,
+            stage=stage,
+            artifact_id=artifact_id,
+            section_titles=section_titles,
+            summary_ids=summary_ids,
+        )
 
     def verify_sample(
         self,
@@ -281,10 +395,18 @@ class KgPipelineManager:
         self,
         stage: KgStageName = "auto",
         *,
+        artifact_id: str | None = None,
+        section_titles: Sequence[str] | None = None,
+        summary_ids: Sequence[str] | None = None,
         title: str | None = None,
         limit: int | None = None,
         raptor_model: str | None = None,
         ontology_model: str | None = None,
+        raptor_effort: str | None = None,
+        ontology_effort: str | None = None,
+        raptor_route: str | None = None,
+        ontology_route: str | None = None,
+        harness_cmd: str | None = None,
         force: bool = False,
         auto_pause_for_verify: bool = True,
     ) -> dict[str, Any]:
@@ -302,6 +424,19 @@ class KgPipelineManager:
             if ontology_model:
                 self._ontology_model = ontology_model.strip()
                 self.service.config.llm_ontology_model = self._ontology_model
+            if raptor_effort:
+                self._raptor_effort = raptor_effort.strip().lower()
+            if ontology_effort:
+                self._ontology_effort = ontology_effort.strip().lower()
+            if raptor_route:
+                self._raptor_route = raptor_route.strip().lower()
+            if ontology_route:
+                self._ontology_route = ontology_route.strip().lower()
+            if harness_cmd is not None and harness_cmd.strip():
+                self._harness_cmd = harness_cmd.strip()
+            self._pending_artifact_id = artifact_id
+            self._pending_section_titles = list(section_titles) if section_titles else None
+            self._pending_summary_ids = list(summary_ids) if summary_ids else None
             self._pending_title = title
             self._pending_limit = limit
             self._pending_force = force
@@ -363,9 +498,15 @@ class KgPipelineManager:
                     self._total = 0
                     self._touch()
                 result["raptor"] = self.service.summarize_graph(
+                    artifact_id=self._pending_artifact_id,
                     title=title,
                     limit=limit,
                     force=force,
+                    section_filter=self._pending_section_titles,
+                    model_override=self._raptor_model,
+                    effort_override=self._raptor_effort,
+                    route_override=self._raptor_route,
+                    harness_cmd_override=self._harness_cmd or None,
                     progress_cb=self._on_progress,
                 )
                 if stage == "auto" and auto_pause_for_verify:
@@ -383,9 +524,15 @@ class KgPipelineManager:
                     self._total = 0
                     self._touch()
                 result["summary_ontology"] = self.service.extract_summary_ontology(
+                    artifact_id=self._pending_artifact_id,
                     title=title,
                     limit=limit,
                     force=force,
+                    summary_ids=self._pending_summary_ids,
+                    model_override=self._ontology_model,
+                    effort_override=self._ontology_effort,
+                    route_override=self._ontology_route,
+                    harness_cmd_override=self._harness_cmd or None,
                     progress_cb=self._on_progress,
                 )
 

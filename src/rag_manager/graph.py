@@ -15,11 +15,16 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
+import shlex
+import shutil
+import subprocess
 from collections import defaultdict
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Protocol
+from pathlib import Path
+from typing import Any, Literal, Protocol
 
 import httpx
 import networkx as nx
@@ -346,6 +351,7 @@ class OpenAICompatibleConceptClient:
     timeout: float = 60.0
     max_output_tokens: int = 2048
     max_chars_per_chunk: int = 4000
+    reasoning_effort: str = "none"
     client: httpx.Client | None = None
     _owns_client: bool = field(init=False, repr=False, default=False)
     _client: httpx.Client = field(init=False, repr=False)
@@ -378,6 +384,8 @@ class OpenAICompatibleConceptClient:
             "max_tokens": self.max_output_tokens,
             "max_completion_tokens": self.max_output_tokens,
         }
+        if self.reasoning_effort and self.reasoning_effort != "none":
+            payload["reasoning_effort"] = self.reasoning_effort
         try:
             resp = self._client.post(
                 f"{self.base_url}/chat/completions", json=payload, headers=headers
@@ -396,7 +404,7 @@ class OpenAICompatibleConceptClient:
         headers = {"Content-Type": "application/json"}
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
-        payload = {
+        payload: dict[str, Any] = {
             "model": self.model,
             "messages": [
                 {"role": "system", "content": _SUMMARY_SYSTEM_PROMPT},
@@ -409,6 +417,10 @@ class OpenAICompatibleConceptClient:
             "max_tokens": self.max_output_tokens,
             "max_completion_tokens": self.max_output_tokens,
         }
+        if self.reasoning_effort and self.reasoning_effort != "none":
+            payload["reasoning_effort"] = self.reasoning_effort
+        if self.reasoning_effort and self.reasoning_effort != "none":
+            payload["reasoning_effort"] = self.reasoning_effort
         try:
             resp = self._client.post(
                 f"{self.base_url}/chat/completions", json=payload, headers=headers
@@ -432,6 +444,7 @@ class GeminiConceptClient:
     timeout: float = 60.0
     max_output_tokens: int = 2048
     max_chars_per_chunk: int = 4000
+    reasoning_effort: str = "none"
     client: httpx.Client | None = None
     _owns_client: bool = field(init=False, repr=False, default=False)
     _client: httpx.Client = field(init=False, repr=False)
@@ -494,9 +507,97 @@ class GeminiConceptClient:
         return str(content).strip()[:2048]
 
 
-def create_llm_client(config: RagConfig, *, model_override: str | None = None) -> ConceptLLMClient:
-    """Build the configured cloud LLM client (never an Ollama local LLM)."""
+def detect_local_harnesses() -> list[dict[str, str]]:
+    """Detect installed agent harness CLIs / desktop apps on Windows/PATH."""
+    found: list[dict[str, str]] = []
+    cli_presets = (
+        ("opencode", "opencode run"),
+        ("freebuff", "freebuff --print"),
+        ("command-code", "command-code"),
+        ("deepseek-harness", "deepseek-harness"),
+        ("claude", "claude -p"),
+    )
+    for name, default_cmd in cli_presets:
+        exe = shutil.which(name)
+        if exe:
+            found.append({"name": name, "path": exe, "cmd": default_cmd})
+    programs_dir = Path(os.environ.get("LOCALAPPDATA", "")) / "Programs"
+    if programs_dir.is_dir():
+        for folder in sorted(programs_dir.iterdir()):
+            low = folder.name.lower()
+            if any(k in low for k in ("opencode", "freebuff", "deepseek", "command")):
+                found.append({"name": folder.name, "path": str(folder), "cmd": ""})
+    return found
+
+
+@dataclass(slots=True)
+class SubprocessHarnessConceptClient:
+    """Headless CLI runner piping KG prompts to an external agent harness via stdin."""
+
+    command_template: str
+    model: str = ""
+    timeout: float = 120.0
+    max_chars_per_chunk: int = 4000
+
+    def close(self) -> None:
+        return None
+
+    def _run(self, prompt: str) -> str:
+        rendered = self.command_template.replace("{model}", self.model or "").strip()
+        argv = shlex.split(rendered, posix=False)
+        if not argv:
+            raise ConceptLLMError("Harness CLI command is empty")
+        try:
+            proc = subprocess.run(
+                argv,
+                input=prompt,
+                capture_output=True,
+                text=True,
+                timeout=self.timeout,
+                shell=False,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise ConceptLLMError(f"Harness CLI failed: {type(exc).__name__}") from exc
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout).strip()[:200]
+            raise ConceptLLMError(f"Harness CLI exited {proc.returncode}: {err}")
+        return proc.stdout.strip()
+
+    def extract(self, chunk: GraphChunk, *, max_concepts: int) -> Extraction:
+        prompt = (
+            f"{_LLM_SYSTEM_PROMPT}\n\n"
+            f"Artifact: {chunk.title}\nSection: {chunk.chapter or '-'}\n"
+            f"xref_id: {chunk.xref_id}\n\n{chunk.text_content[: self.max_chars_per_chunk]}"
+        )
+        return parse_llm_extraction(self._run(prompt), max_concepts=max_concepts)
+
+    def summarize(self, title: str, text: str) -> str:
+        prompt = f"{_SUMMARY_SYSTEM_PROMPT}\n\nTitle: {title}\n\n{text[: self.max_chars_per_chunk]}"
+        return self._run(prompt)[:2048]
+
+
+def create_llm_client(
+    config: RagConfig,
+    *,
+    model_override: str | None = None,
+    effort_override: str | None = None,
+    route_override: str | None = None,
+    harness_cmd_override: str | None = None,
+) -> ConceptLLMClient:
+    """Build the configured cloud LLM or headless harness CLI client (never local Ollama LLM)."""
     resolved_model = (model_override or "").strip() or config.llm_model
+    resolved_effort = (effort_override or "none").strip().lower()
+    resolved_route = (route_override or "cliproxy").strip().lower()
+    if resolved_route == "harness":
+        cmd = (harness_cmd_override or "").strip() or config.harness_cmd
+        if not cmd:
+            raise ValueError("Harness CLI route selected but no harness command is configured")
+        return SubprocessHarnessConceptClient(
+            command_template=cmd,
+            model=resolved_model,
+            timeout=max(config.llm_timeout_seconds, 120.0),
+            max_chars_per_chunk=config.llm_max_chars_per_chunk,
+        )
     if config.llm_provider == "gemini":
         if not config.llm_api_key:
             raise ValueError("Gemini concept extraction requires an API key")
@@ -512,6 +613,7 @@ def create_llm_client(config: RagConfig, *, model_override: str | None = None) -
         api_key=config.llm_api_key,
         timeout=config.llm_timeout_seconds,
         max_chars_per_chunk=config.llm_max_chars_per_chunk,
+        reasoning_effort=resolved_effort,
     )
 
 
@@ -773,6 +875,7 @@ def summarize_raptor(
     limit: int | None = None,
     force: bool = False,
     config: SummarizerConfig | None = None,
+    section_filter: Sequence[str] | None = None,
     progress_cb: Callable[[int, int, str], None] | None = None,
     pause_check: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
@@ -796,6 +899,9 @@ def summarize_raptor(
     sections = _group_chunks_for_raptor(
         chunks, max_sections_per_book=min(settings.max_sections, 24)
     )
+    if section_filter:
+        wanted = {s.strip() for s in section_filter if s.strip()}
+        sections = [item for item in sections if item[0][1] in wanted]
     existing = store.get_summary_node_ids()
     records: list[SummaryNodeRecord] = []
     children: dict[str, list[SummaryNodeRecord]] = defaultdict(list)
@@ -926,12 +1032,13 @@ def extract_summary_ontology(
     batch_size: int = 16,
     max_concepts: int = 12,
     strict_relations: bool = True,
+    summary_ids: Sequence[str] | None = None,
     progress_cb: Callable[[int, int, str], None] | None = None,
 ) -> dict[str, Any]:
     """Summary-First KG: extract strict Learning-Ontology edges from RAPTOR summary nodes.
 
     Caches per ``(summary_id, sha256(summary_text), "summary_ontology")`` in
-    ``concept_extraction_state`` so runs can pause and resume without re-spending tokens.
+    ``summary_extraction_state`` so runs can pause and resume without re-spending tokens.
     """
     nodes = store.iter_summary_nodes(
         artifact_id=artifact_id,
@@ -939,6 +1046,9 @@ def extract_summary_ontology(
         level=level,
         limit=limit,
     )
+    if summary_ids:
+        wanted_ids = {s.strip() for s in summary_ids if s.strip()}
+        nodes = [n for n in nodes if n.summary_id in wanted_ids]
     done = store.get_summary_extracted_hashes(SUMMARY_ONTOLOGY_PASS)
     allowed_relations = set(LEARNING_RELATIONS)
 
@@ -1057,4 +1167,83 @@ def extract_summary_ontology(
         "edges_written": edges_written,
         "edges_filtered": edges_filtered,
         "errors": errors,
+    }
+
+
+def build_harness_prompt(
+    store: IndexStore,
+    *,
+    stage: Literal["raptor", "summary_ontology"],
+    artifact_id: str,
+    section_titles: Sequence[str] | None = None,
+    summary_ids: Sequence[str] | None = None,
+    max_chars_per_item: int = 4500,
+) -> dict[str, Any]:
+    """Build a complete, copy-paste-ready prompt for an external agent harness."""
+    if stage == "raptor":
+        chunks = store.iter_graph_chunks(artifact_id=artifact_id, include_embeddings=False)
+        if not chunks:
+            raise ValueError(f"No text chunks found for artifact '{artifact_id}'")
+        sections = _group_chunks_for_raptor(chunks, max_sections_per_book=24)
+        if section_titles:
+            wanted = {s.strip() for s in section_titles if s.strip()}
+            sections = [item for item in sections if item[0][1] in wanted]
+        if not sections:
+            raise ValueError("No matching sections found for the selected filter")
+        book_title = chunks[0].title
+        xref_id = chunks[0].xref_id
+        blocks: list[str] = []
+        selected_labels: list[str] = []
+        for (_, sec_title), items in sections[:6]:
+            selected_labels.append(sec_title)
+            body = "\n".join(c.text_content for c in items)[:max_chars_per_item]
+            blocks.append(f"### SECTION: {sec_title}\n{body}")
+        prompt = (
+            f"{_SUMMARY_SYSTEM_PROMPT}\n\n"
+            f"Book: {book_title}\n"
+            f"artifact_id: {artifact_id}\n"
+            f"xref_id: {xref_id}\n"
+            f"Selected Sections ({len(selected_labels)}): {', '.join(selected_labels)}\n\n"
+            "For each section below, output a concise 4-6 sentence conceptual summary "
+            "keeping key definitions, formulas, and prerequisite ideas.\n\n" + "\n\n".join(blocks)
+        )
+        return {
+            "ok": True,
+            "stage": "raptor",
+            "artifact_id": artifact_id,
+            "book_title": book_title,
+            "items": selected_labels,
+            "prompt": prompt,
+        }
+
+    # stage == "summary_ontology"
+    nodes = store.iter_summary_nodes(artifact_id=artifact_id, level=0)
+    if summary_ids:
+        wanted_ids = {s.strip() for s in summary_ids if s.strip()}
+        nodes = [n for n in nodes if n.summary_id in wanted_ids]
+    if not nodes:
+        raise ValueError(
+            f"No RAPTOR L0 summary nodes found for artifact '{artifact_id}'. Run Stage 3 first."
+        )
+    blocks = []
+    picked_ids: list[str] = []
+    for n in nodes[:8]:
+        picked_ids.append(n.summary_id)
+        blocks.append(
+            f"### SUMMARY_ID: {n.summary_id} | {n.title}\n{n.summary_text[:max_chars_per_item]}"
+        )
+    allowed = ", ".join(LEARNING_RELATIONS)
+    prompt = (
+        f"{_LLM_SYSTEM_PROMPT}\n\n"
+        f"STRICT ONTOLOGY RULE: Every edge relation MUST be one of: [{allowed}]. "
+        "Do NOT emit biographical or publisher trivia.\n"
+        f"artifact_id: {artifact_id}\n"
+        f"Summary Nodes ({len(picked_ids)}): {', '.join(picked_ids)}\n\n" + "\n\n".join(blocks)
+    )
+    return {
+        "ok": True,
+        "stage": "summary_ontology",
+        "artifact_id": artifact_id,
+        "items": picked_ids,
+        "prompt": prompt,
     }

@@ -595,12 +595,69 @@
   const smPill = document.getElementById("kg-sm-pill");
   const raptorSel = document.getElementById("kg-raptor-model");
   const ontoSel = document.getElementById("kg-ontology-model");
+  const raptorRouteSel = document.getElementById("kg-raptor-route");
+  const ontoRouteSel = document.getElementById("kg-ontology-route");
+  const raptorEffSel = document.getElementById("kg-raptor-effort");
+  const ontoEffSel = document.getElementById("kg-ontology-effort");
+  const bookSel = document.getElementById("kg-book-select");
+  const harnessInput = document.getElementById("kg-harness-cmd");
+  const sectionsBox = document.getElementById("kg-sections-box");
+  const promptPreview = document.getElementById("kg-prompt-preview");
   const titleInput = document.getElementById("kg-title-filter");
   const limitInput = document.getElementById("kg-limit-input");
   const progFill = document.getElementById("kg-progress-fill");
   const approveBtn = document.getElementById("kg-btn-approve");
   const verifyOut = document.getElementById("kg-verify-output");
   let kgPollTimer = null;
+
+  function selectedSections() {
+    if (!sectionsBox) return { titles: null, ids: null };
+    const checked = Array.from(sectionsBox.querySelectorAll("input[type=checkbox]:checked"));
+    if (!checked.length) return { titles: null, ids: null };
+    return {
+      titles: checked.map((el) => el.getAttribute("data-title")).filter(Boolean),
+      ids: checked.map((el) => el.getAttribute("data-sumid")).filter(Boolean),
+    };
+  }
+
+  async function loadKgBooks() {
+    if (!bookSel) return;
+    try {
+      const data = await apiFetch("/v1/kg/books");
+      const prev = bookSel.value;
+      bookSel.innerHTML = "<option value=\"\">All Embedded Books (or pick one…)</option>";
+      (data.books || []).forEach((b) => {
+        const opt = document.createElement("option");
+        opt.value = b.artifact_id;
+        opt.textContent = `${b.title} (R:${b.raptor_nodes} / O:${b.ontology_done})`;
+        if (b.artifact_id === prev) opt.selected = true;
+        bookSel.appendChild(opt);
+      });
+    } catch (_err) {
+      // non-fatal
+    }
+  }
+
+  async function loadKgSections(artifactId) {
+    if (!sectionsBox) return;
+    if (!artifactId) {
+      sectionsBox.hidden = true;
+      sectionsBox.innerHTML = "";
+      return;
+    }
+    const data = await apiFetch(`/v1/kg/sections?artifact_id=${encodeURIComponent(artifactId)}`);
+    const secs = data.sections || [];
+    sectionsBox.innerHTML = "";
+    secs.forEach((s) => {
+      const lbl = document.createElement("label");
+      lbl.className = "chk-inline";
+      lbl.style.marginRight = "12px";
+      const badge = s.ontologized ? " [L3+L4]" : s.summarized ? " [L3]" : "";
+      lbl.innerHTML = `<input type="checkbox" data-title="${s.section_title.replace(/"/g, "&quot;")}" data-sumid="${s.summary_id}" /> <span>${s.section_title} (${s.chunks} ch)${badge}</span>`;
+      sectionsBox.appendChild(lbl);
+    });
+    sectionsBox.hidden = secs.length === 0;
+  }
 
   function fillModelSelect(sel, models, current) {
     if (!sel || !Array.isArray(models) || !models.length) return;
@@ -648,16 +705,55 @@
   }
 
   async function startStage(stage) {
+    const picked = selectedSections();
     const body = {
       stage,
+      artifact_id: bookSel && bookSel.value ? bookSel.value : null,
+      section_titles: picked.titles,
+      summary_ids: picked.ids,
       title: titleInput && titleInput.value.trim() ? titleInput.value.trim() : null,
       limit: limitInput && Number(limitInput.value) > 0 ? Number(limitInput.value) : null,
       raptor_model: raptorSel ? raptorSel.value : null,
       ontology_model: ontoSel ? ontoSel.value : null,
+      raptor_effort: raptorEffSel ? raptorEffSel.value : null,
+      ontology_effort: ontoEffSel ? ontoEffSel.value : null,
+      raptor_route: raptorRouteSel ? raptorRouteSel.value : null,
+      ontology_route: ontoRouteSel ? ontoRouteSel.value : null,
+      harness_cmd: harnessInput && harnessInput.value.trim() ? harnessInput.value.trim() : null,
       auto_pause_for_verify: stage === "auto",
     };
     await apiFetch("/v1/kg/start", { method: "POST", body: JSON.stringify(body) });
     refreshKg(false);
+  }
+
+  async function copyPrompt(stage) {
+    const aid = bookSel ? bookSel.value : "";
+    if (!aid) {
+      if (statusLine) statusLine.textContent = "Select a book first to generate a Copy Prompt.";
+      return;
+    }
+    const picked = selectedSections();
+    const data = await apiFetch("/v1/kg/prompt", {
+      method: "POST",
+      body: JSON.stringify({
+        stage,
+        artifact_id: aid,
+        section_titles: picked.titles,
+        summary_ids: picked.ids,
+      }),
+    });
+    if (promptPreview) {
+      promptPreview.value = data.prompt || "";
+      promptPreview.hidden = false;
+    }
+    if (navigator.clipboard && data.prompt) {
+      try {
+        await navigator.clipboard.writeText(data.prompt);
+      } catch (_err) {
+        // preview textarea still populated
+      }
+    }
+    if (statusLine) statusLine.textContent = `Copied ${stage} prompt (${(data.items || []).length} items) to clipboard!`;
   }
 
   async function verifyStage(stage) {
@@ -675,11 +771,17 @@
     verifyOut.appendChild(pre);
   }
 
-  tabBtn.addEventListener("click", () => refreshKg(true));
+  tabBtn.addEventListener("click", () => {
+    refreshKg(true);
+    loadKgBooks();
+  });
+  bookSel?.addEventListener("change", () => loadKgSections(bookSel.value));
   document.getElementById("kg-btn-auto")?.addEventListener("click", () => startStage("auto"));
   document.getElementById("kg-btn-s1")?.addEventListener("click", () => startStage("structural"));
   document.getElementById("kg-btn-s3")?.addEventListener("click", () => startStage("raptor"));
   document.getElementById("kg-btn-s4")?.addEventListener("click", () => startStage("summary_ontology"));
+  document.getElementById("kg-btn-copy-s3")?.addEventListener("click", () => copyPrompt("raptor"));
+  document.getElementById("kg-btn-copy-s4")?.addEventListener("click", () => copyPrompt("summary_ontology"));
   document.getElementById("kg-btn-pause")?.addEventListener("click", async () => { await apiFetch("/v1/kg/pause", { method: "POST" }); refreshKg(false); });
   document.getElementById("kg-btn-resume")?.addEventListener("click", async () => { await apiFetch("/v1/kg/resume", { method: "POST" }); refreshKg(false); });
   document.getElementById("kg-btn-cancel")?.addEventListener("click", async () => { await apiFetch("/v1/kg/cancel", { method: "POST" }); refreshKg(false); });

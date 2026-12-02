@@ -208,12 +208,27 @@ class PowerPlanRequest(BaseModel):
 
 class KgStartRequest(BaseModel):
     stage: KgStageName = "auto"
+    artifact_id: str | None = None
+    section_titles: list[str] | None = None
+    summary_ids: list[str] | None = None
     title: str | None = None
     limit: int | None = Field(default=None, ge=1, le=50000)
     raptor_model: str | None = None
     ontology_model: str | None = None
+    raptor_effort: str | None = None
+    ontology_effort: str | None = None
+    raptor_route: str | None = None
+    ontology_route: str | None = None
+    harness_cmd: str | None = None
     force: bool = False
     auto_pause_for_verify: bool = True
+
+
+class KgPromptRequest(BaseModel):
+    stage: Literal["raptor", "summary_ontology"] = "raptor"
+    artifact_id: str = Field(..., min_length=1)
+    section_titles: list[str] | None = None
+    summary_ids: list[str] | None = None
 
 
 def create_app(
@@ -543,14 +558,45 @@ def create_app(
     ) -> dict[str, Any]:
         return kg_mgr.verify_sample(stage, sample_size=sample_size)
 
+    @app.get("/v1/kg/books")
+    def get_kg_books() -> dict[str, Any]:
+        books = kg_mgr.list_books()
+        return {"ok": True, "count": len(books), "books": books}
+
+    @app.get("/v1/kg/sections")
+    def get_kg_sections(
+        artifact_id: Annotated[str, Query(min_length=1)],
+    ) -> dict[str, Any]:
+        return kg_mgr.list_sections(artifact_id)
+
+    @app.post("/v1/kg/prompt")
+    def post_kg_prompt(body: KgPromptRequest) -> dict[str, Any]:
+        try:
+            return kg_mgr.build_prompt(
+                stage=body.stage,
+                artifact_id=body.artifact_id,
+                section_titles=body.section_titles,
+                summary_ids=body.summary_ids,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @app.post("/v1/kg/start")
     def post_kg_start(body: KgStartRequest) -> dict[str, Any]:
         return kg_mgr.start(
             body.stage,
+            artifact_id=body.artifact_id,
+            section_titles=body.section_titles,
+            summary_ids=body.summary_ids,
             title=body.title,
             limit=body.limit,
             raptor_model=body.raptor_model,
             ontology_model=body.ontology_model,
+            raptor_effort=body.raptor_effort,
+            ontology_effort=body.ontology_effort,
+            raptor_route=body.raptor_route,
+            ontology_route=body.ontology_route,
+            harness_cmd=body.harness_cmd,
             force=body.force,
             auto_pause_for_verify=body.auto_pause_for_verify,
         )

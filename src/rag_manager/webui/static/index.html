@@ -219,23 +219,63 @@
 
         <div class="toolbar">
           <div class="filters">
-            <select id="kg-raptor-model" aria-label="RAPTOR Model (Budget)"></select>
-            <select id="kg-ontology-model" aria-label="Ontology Model (Smart)"></select>
-            <input id="kg-title-filter" type="text" placeholder="Optional book title filter…" aria-label="KG book title filter" />
-            <input id="kg-limit-input" type="number" min="1" placeholder="Limit chunks/nodes" aria-label="KG limit" />
+            <select id="kg-raptor-route" aria-label="Stage 3 Route">
+              <option value="cliproxy">Stage 3 Route: CLIProxyAPI</option>
+              <option value="harness">Stage 3 Route: Harness CLI</option>
+            </select>
+            <select id="kg-raptor-model" aria-label="RAPTOR Model"></select>
+            <select id="kg-raptor-effort" aria-label="Stage 3 Effort">
+              <option value="none">Effort: none</option>
+              <option value="low" selected>Effort: low</option>
+              <option value="medium">Effort: medium</option>
+              <option value="high">Effort: high</option>
+            </select>
           </div>
         </div>
+
+        <div class="toolbar" style="margin-top: 8px;">
+          <div class="filters">
+            <select id="kg-ontology-route" aria-label="Stage 4 Route">
+              <option value="cliproxy">Stage 4 Route: CLIProxyAPI</option>
+              <option value="harness">Stage 4 Route: Harness CLI</option>
+            </select>
+            <select id="kg-ontology-model" aria-label="Ontology Model"></select>
+            <select id="kg-ontology-effort" aria-label="Stage 4 Effort">
+              <option value="none">Effort: none</option>
+              <option value="low">Effort: low</option>
+              <option value="medium">Effort: medium</option>
+              <option value="high" selected>Effort: high</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="toolbar" style="margin-top: 8px;">
+          <div class="filters">
+            <select id="kg-book-select" aria-label="Select embedded book">
+              <option value="">All Embedded Books (or pick one…)</option>
+            </select>
+            <input id="kg-harness-cmd" type="text" placeholder="Harness CLI cmd (e.g. opencode run --model {model})" aria-label="Harness CLI command" />
+            <input id="kg-title-filter" type="text" placeholder="Optional title filter…" aria-label="KG book title filter" />
+            <input id="kg-limit-input" type="number" min="1" placeholder="Limit" aria-label="KG limit" />
+          </div>
+        </div>
+
+        <div id="kg-sections-box" style="margin: 10px 0; max-height: 150px; overflow-y: auto;" hidden></div>
 
         <div class="queue-actions" style="margin: 12px 0; flex-wrap: wrap;">
           <button id="kg-btn-auto" class="btn btn-primary" type="button">Run Auto (Pause to Verify)</button>
           <button id="kg-btn-s1" class="btn btn-secondary" type="button">Stage 1: Structural ($0)</button>
           <button id="kg-btn-s3" class="btn btn-secondary" type="button">Stage 3: RAPTOR</button>
           <button id="kg-btn-s4" class="btn btn-secondary" type="button">Stage 4: Ontology</button>
+          <button id="kg-btn-copy-s3" class="btn btn-ghost" type="button">Copy Stage 3 Prompt</button>
+          <button id="kg-btn-copy-s4" class="btn btn-ghost" type="button">Copy Stage 4 Prompt</button>
           <button id="kg-btn-pause" class="btn btn-ghost" type="button">Pause</button>
           <button id="kg-btn-resume" class="btn btn-ghost" type="button">Resume</button>
           <button id="kg-btn-cancel" class="btn btn-danger" type="button">Cancel</button>
           <button id="kg-btn-approve" class="btn btn-primary" type="button" disabled>Approve &amp; Run Stage 4</button>
         </div>
+
+        <textarea id="kg-prompt-preview" rows="5" style="width: 100%; margin-bottom: 10px; font-family: monospace;" hidden readonly></textarea>
 
         <div id="kg-coverage-line" class="muted" style="margin-bottom: 10px;">Loading coverage…</div>
         <div class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">

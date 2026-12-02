@@ -719,3 +719,92 @@ def test_kg_pipeline_manager_and_rest_routes(tmp_path: Path) -> None:
             assert r_unauth.status_code == 401
     finally:
         svc.close()
+
+
+def test_effort_level_harness_cli_and_copy_prompt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json as _json
+    import subprocess as _sp
+
+    import httpx
+
+    from rag_manager.db import GraphChunk
+    from rag_manager.graph import (
+        OpenAICompatibleConceptClient,
+        SubprocessHarnessConceptClient,
+        build_harness_prompt,
+    )
+
+    seen_payloads: list[dict[str, object]] = []
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        seen_payloads.append(_json.loads(req.content.decode("utf-8")))
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": "Concise study summary."}}]},
+        )
+
+    client = OpenAICompatibleConceptClient(
+        base_url="http://127.0.0.1:8317/v1",
+        model="groq/qwen3.8-27b",
+        reasoning_effort="high",
+        client=httpx.Client(transport=httpx.MockTransport(_handler)),
+    )
+    out = client.summarize("Ch 1", "Ohm's Law V=IR")
+    assert out == "Concise study summary."
+    assert seen_payloads[0].get("reasoning_effort") == "high"
+
+    # Mocked headless Harness CLI runner
+    def _fake_run(*args: object, **kwargs: object) -> _sp.CompletedProcess[str]:
+        return _sp.CompletedProcess(
+            args=["opencode", "run"],
+            returncode=0,
+            stdout='{"concepts":[{"name":"Ohm Law","type":"concept"}],"edges":[]}',
+            stderr="",
+        )
+
+    monkeypatch.setattr(_sp, "run", _fake_run)
+    h_client = SubprocessHarnessConceptClient(command_template="opencode run --model {model}")
+    ext = h_client.extract(
+        GraphChunk(
+            chunk_id="c1",
+            artifact_id="a1",
+            xref_id="x1",
+            title="EE 101",
+            chapter="Ch 1",
+            text_content="Ohm's law",
+            content_hash="h1",
+        ),
+        max_concepts=5,
+    )
+    assert ext.concepts and ext.concepts[0].name == "Ohm Law"
+
+    # Books, sections, and Copy Prompt REST endpoints
+    svc = _make_service(tmp_path)
+    try:
+        art_id, _ = _seed_artifact(svc.store, ["# Chapter 1: Circuits\nOhm's Law V = IR."])
+        p_res = build_harness_prompt(svc.store, stage="raptor", artifact_id=art_id)
+        assert p_res["ok"] is True
+        assert art_id in p_res["prompt"]
+
+        app_instance = create_app(svc, api_token="test-token", expected_port=27130)
+        headers = {"Authorization": "Bearer test-token"}
+        with TestClient(app_instance, base_url="http://127.0.0.1:27130") as tc:
+            r_books = tc.get("/v1/kg/books", headers=headers)
+            assert r_books.status_code == 200
+            assert r_books.json()["count"] == 1
+
+            r_secs = tc.get(f"/v1/kg/sections?artifact_id={art_id}", headers=headers)
+            assert r_secs.status_code == 200
+            assert r_secs.json()["sections"]
+
+            r_prompt = tc.post(
+                "/v1/kg/prompt",
+                headers=headers,
+                json={"stage": "raptor", "artifact_id": art_id},
+            )
+            assert r_prompt.status_code == 200
+            assert "Ohm's Law" in r_prompt.json()["prompt"]
+    finally:
+        svc.close()

@@ -275,11 +275,20 @@ class RagService:
         limit: int | None = None,
         force: bool = False,
         max_sections: int | None = None,
+        section_filter: Sequence[str] | None = None,
+        model_override: str | None = None,
+        effort_override: str | None = None,
+        route_override: str | None = None,
+        harness_cmd_override: str | None = None,
         progress_cb: Callable[[int, int, str], None] | None = None,
     ) -> dict[str, Any]:
-        """Build RAPTOR Section -> Book -> Concept summaries via the cloud LLM."""
+        """Build RAPTOR Section -> Book -> Concept summary nodes via cloud LLM or harness CLI."""
         llm_client = create_llm_client(
-            self.config, model_override=self.config.llm_raptor_model or None
+            self.config,
+            model_override=model_override or self.config.llm_raptor_model or None,
+            effort_override=effort_override or self.config.llm_raptor_effort,
+            route_override=route_override or self.config.llm_raptor_route,
+            harness_cmd_override=harness_cmd_override,
         )
         try:
             config = (
@@ -296,6 +305,7 @@ class RagService:
                     limit=limit,
                     force=force,
                     config=config,
+                    section_filter=section_filter,
                     progress_cb=progress_cb,
                 )
         finally:
@@ -311,11 +321,20 @@ class RagService:
         force: bool = False,
         batch_size: int = 16,
         strict_relations: bool = True,
+        summary_ids: Sequence[str] | None = None,
+        model_override: str | None = None,
+        effort_override: str | None = None,
+        route_override: str | None = None,
+        harness_cmd_override: str | None = None,
         progress_cb: Callable[[int, int, str], None] | None = None,
     ) -> dict[str, Any]:
         """Extract strict Learning-Ontology edges from RAPTOR summary nodes (Summary-First KG)."""
         llm_client = create_llm_client(
-            self.config, model_override=self.config.llm_ontology_model or None
+            self.config,
+            model_override=model_override or self.config.llm_ontology_model or None,
+            effort_override=effort_override or self.config.llm_ontology_effort,
+            route_override=route_override or self.config.llm_ontology_route,
+            harness_cmd_override=harness_cmd_override,
         )
         try:
             with self._write_lock:
@@ -329,6 +348,7 @@ class RagService:
                     force=force,
                     batch_size=batch_size,
                     strict_relations=strict_relations,
+                    summary_ids=summary_ids,
                     progress_cb=progress_cb,
                 )
         finally:
