@@ -18,7 +18,6 @@ from rag_manager.connectors.anki import AnkiUnavailableError
 from rag_manager.connectors.books import RenderImageMode
 from rag_manager.db import IndexStore
 from rag_manager.embedder import OllamaMultimodalClient, OllamaUnavailableError
-from rag_manager.ingest.pipeline import ingest_book_file
 from rag_manager.server import DEFAULT_HOST, DEFAULT_PORT, LOOPBACK_HOSTS, run_server
 from rag_manager.service import RagService
 from rag_manager.transcribe import TranscriptionUnavailableError
@@ -200,18 +199,12 @@ def ingest_book(
                 sys.stderr.write(f"[ingest] {idx}/{total} ({modality})\n")
                 sys.stderr.flush()
 
-        result = ingest_book_file(
+        result = svc.ingest_book(
             book_path,
-            store=svc.store,
-            embedder=svc.embedder,
-            cache_dir=svc.config.cache_dir,
             render_images=render_images,
             max_image_pages=None if max_image_pages <= 0 else max_image_pages,
             max_pages=max_pages,
-            profile=profile or svc.config.thermal_profile,
-            batch_size=None if profile else svc.config.embed_batch_size,
-            delay_ms=None if profile else svc.embedder.delay_ms,
-            image_delay_ms=None if profile else svc.embedder.image_delay_ms,
+            profile=profile,
             force=force,
             progress_cb=_log_progress,
         )

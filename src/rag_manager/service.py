@@ -372,6 +372,9 @@ class RagService:
         profile: str | None = None,
         force: bool = False,
         backfill_images: bool = False,
+        progress_cb: Callable[[int, int, str], None] | None = None,
+        pause_event: threading.Event | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> IngestResult:
         """Ingest or skip a PDF/EPUB book under the single-writer lock."""
         with self._write_lock:
@@ -387,6 +390,9 @@ class RagService:
                     profile=profile,
                     force=force,
                     backfill_images=backfill_images,
+                    progress_cb=progress_cb,
+                    pause_event=pause_event,
+                    cancel_event=cancel_event,
                 )
             else:
                 result = ingest_book_file(
@@ -403,6 +409,9 @@ class RagService:
                     image_delay_ms=self.embedder.image_delay_ms,
                     force=force,
                     backfill_images=backfill_images,
+                    progress_cb=progress_cb,
+                    pause_event=pause_event,
+                    cancel_event=cancel_event,
                 )
             if result.status == "indexed" and result.artifact_id:
                 ConceptGraphExtractor(self.store).extract(

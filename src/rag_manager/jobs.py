@@ -16,7 +16,7 @@ from typing import Any
 
 from rag_manager.config import THERMAL_PROFILES, get_thermal_profile
 from rag_manager.connectors.books import RenderImageMode
-from rag_manager.ingest.pipeline import IngestCancelledError, ingest_book_file
+from rag_manager.ingest.pipeline import IngestCancelledError
 from rag_manager.service import RagService
 
 KNOWN_POWER_PLANS: dict[str, tuple[str, str]] = {
@@ -317,21 +317,17 @@ class IngestJobManager:
                 self._notify_listeners()
 
         try:
-            with self.service._write_lock:
-                res = ingest_book_file(
-                    job.file_path,
-                    store=self.service.store,
-                    embedder=self.service.embedder,
-                    cache_dir=self.service.config.cache_dir,
-                    render_images=job.render_images,
-                    max_image_pages=job.max_image_pages,
-                    profile=job.profile,
-                    force=job.force,
-                    backfill_images=job.backfill_images,
-                    progress_cb=on_progress,
-                    pause_event=self._pause_event,
-                    cancel_event=self._cancel_event,
-                )
+            res = self.service.ingest_book(
+                job.file_path,
+                render_images=job.render_images,
+                max_image_pages=job.max_image_pages,
+                profile=job.profile,
+                force=job.force,
+                backfill_images=job.backfill_images,
+                progress_cb=on_progress,
+                pause_event=self._pause_event,
+                cancel_event=self._cancel_event,
+            )
             with self._lock:
                 job.status = "completed"
                 job.current_chunk = job.total_chunks or res.total_chunks
