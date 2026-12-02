@@ -267,9 +267,16 @@ class KgPipelineManager:
             sample_by_art: dict[str, list[str]] = {}
             for r in conn.execute(
                 "SELECT artifact_id, text_content FROM chunks "
-                "WHERE modality = 'text' AND chunk_index < 15"
+                "WHERE modality = 'text' AND chunk_index >= 15 AND chunk_index < 45"
             ).fetchall():
                 sample_by_art.setdefault(str(r["artifact_id"]), []).append(str(r["text_content"]))
+            for r in conn.execute(
+                "SELECT artifact_id, text_content FROM chunks "
+                "WHERE modality = 'text' AND chunk_index < 15"
+            ).fetchall():
+                aid_key = str(r["artifact_id"])
+                if aid_key not in sample_by_art:
+                    sample_by_art.setdefault(aid_key, []).append(str(r["text_content"]))
             out: list[dict[str, Any]] = []
             for r in rows:
                 aid = str(r["artifact_id"])

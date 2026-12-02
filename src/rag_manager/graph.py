@@ -988,12 +988,13 @@ def summarize_raptor(
             "errors": [],
         }
 
-    by_art_sample: dict[str, list[str]] = defaultdict(list)
+    by_art_all: dict[str, list[str]] = defaultdict(list)
     for chunk in chunks:
-        if len(by_art_sample[chunk.artifact_id]) < 12:
-            by_art_sample[chunk.artifact_id].append(chunk.text_content)
+        by_art_all[chunk.artifact_id].append(chunk.text_content)
     mojibake_aids = {
-        aid for aid, parts in by_art_sample.items() if is_mojibake_text(" ".join(parts))
+        aid
+        for aid, parts in by_art_all.items()
+        if is_mojibake_text(" ".join(parts[:: max(1, len(parts) // 12)][:12]))
     }
     clean_chunks = [c for c in chunks if c.artifact_id not in mojibake_aids]
 
