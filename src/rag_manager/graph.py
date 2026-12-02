@@ -410,15 +410,13 @@ class OpenAICompatibleConceptClient:
                 {"role": "system", "content": _SUMMARY_SYSTEM_PROMPT},
                 {
                     "role": "user",
-                    "content": f"Title: {title}\n\n{text[: self.max_chars_per_chunk]}",
+                    "content": f"Title: {title}\n\n{text[: max(self.max_chars_per_chunk, 24_000)]}",
                 },
             ],
             "temperature": 0,
             "max_tokens": self.max_output_tokens,
             "max_completion_tokens": self.max_output_tokens,
         }
-        if self.reasoning_effort and self.reasoning_effort != "none":
-            payload["reasoning_effort"] = self.reasoning_effort
         if self.reasoning_effort and self.reasoning_effort != "none":
             payload["reasoning_effort"] = self.reasoning_effort
         try:
@@ -487,7 +485,10 @@ class GeminiConceptClient:
 
     def summarize(self, title: str, text: str) -> str:
         """Summarize one RAPTOR cluster through Gemini (never a local LLM)."""
-        prompt = f"{_SUMMARY_SYSTEM_PROMPT}\n\nTitle: {title}\n\n{text[: self.max_chars_per_chunk]}"
+        prompt = (
+            f"{_SUMMARY_SYSTEM_PROMPT}\n\nTitle: {title}\n\n"
+            f"{text[: max(self.max_chars_per_chunk, 24_000)]}"
+        )
         try:
             resp = self._client.post(
                 f"{self.base_url}/models/{self.model}:generateContent",
@@ -572,7 +573,10 @@ class SubprocessHarnessConceptClient:
         return parse_llm_extraction(self._run(prompt), max_concepts=max_concepts)
 
     def summarize(self, title: str, text: str) -> str:
-        prompt = f"{_SUMMARY_SYSTEM_PROMPT}\n\nTitle: {title}\n\n{text[: self.max_chars_per_chunk]}"
+        prompt = (
+            f"{_SUMMARY_SYSTEM_PROMPT}\n\nTitle: {title}\n\n"
+            f"{text[: max(self.max_chars_per_chunk, 24_000)]}"
+        )
         return self._run(prompt)[:2048]
 
 
@@ -797,9 +801,53 @@ def personalized_pagerank(
 class SummarizerConfig:
     """Bounded settings for RAPTOR bottom-up summarization."""
 
-    max_chars_per_section: int = 6000
-    max_sections: int = 40
+    max_chars_per_section: int = 24_000
+    max_sections: int = 80
     max_concepts: int = 12
+
+
+_COMMON_STOPWORDS = frozenset(
+    {
+        "the",
+        "and",
+        "of",
+        "to",
+        "in",
+        "is",
+        "a",
+        "that",
+        "for",
+        "with",
+        "as",
+        "on",
+        "by",
+        "are",
+        "this",
+        "be",
+        "or",
+        "from",
+    }
+)
+_ALLOWED_SYMBOLS = frozenset("–—‘’“”•°±×÷µΩπαβγδεθλμσφωΔΣΩ≈≠≤≥→←↔∈∞√∫∂∑⋅′″\n\t\r ")
+
+
+def is_mojibake_text(sample: str) -> bool:
+    """Return True if a text sample looks like broken PDF font/CMap encoding."""
+    total = len(sample)
+    if total < 250:
+        return False
+    bengali = sum(1 for ch in sample if "\u0980" <= ch <= "\u09ff")
+    if bengali / total > 0.15:
+        return False
+    weird = sum(1 for ch in sample if ord(ch) > 127 and ch not in _ALLOWED_SYMBOLS)
+    if (weird / total) > 0.15:
+        return True
+    words = re.findall(r"[A-Za-z]{2,}", sample.lower())
+    if len(words) >= 20:
+        stops = sum(1 for w in words if w in _COMMON_STOPWORDS)
+        if (stops / len(words)) < 0.04:
+            return True
+    return False
 
 
 def _mean_embedding(vectors: list[list[float]]) -> bytes | None:
@@ -879,8 +927,34 @@ def _group_chunks_for_raptor(
             by_chapter: dict[str, list[GraphChunk]] = defaultdict(list)
             for c in items:
                 by_chapter[c.chapter or "Overview"].append(c)
-            for ch_name, ch_items in sorted(by_chapter.items())[:cap]:
-                grouped.append(((aid, ch_name), ch_items))
+            total_chars = sum(len(c.text_content) for c in items)
+            effective_target = max(base_target, (total_chars + cap - 1) // cap)
+            added = 0
+            for ch_name, ch_items in sorted(by_chapter.items()):
+                if added >= cap:
+                    break
+                ch_chars = sum(len(c.text_content) for c in ch_items)
+                if ch_chars <= effective_target:
+                    grouped.append(((aid, ch_name), ch_items))
+                    added += 1
+                    continue
+                part_num = 1
+                part_chunks: list[GraphChunk] = []
+                part_chars = 0
+                for c in ch_items:
+                    c_len = len(c.text_content)
+                    if part_chunks and (part_chars + c_len) > effective_target and added < cap - 1:
+                        grouped.append(((aid, f"{ch_name} (Part {part_num})"), list(part_chunks)))
+                        part_num += 1
+                        added += 1
+                        part_chunks.clear()
+                        part_chars = 0
+                    part_chunks.append(c)
+                    part_chars += c_len
+                if part_chunks and added < cap:
+                    label = f"{ch_name} (Part {part_num})" if part_num > 1 else ch_name
+                    grouped.append(((aid, label), list(part_chunks)))
+                    added += 1
     return grouped
 
 
@@ -914,8 +988,17 @@ def summarize_raptor(
             "errors": [],
         }
 
+    by_art_sample: dict[str, list[str]] = defaultdict(list)
+    for chunk in chunks:
+        if len(by_art_sample[chunk.artifact_id]) < 12:
+            by_art_sample[chunk.artifact_id].append(chunk.text_content)
+    mojibake_aids = {
+        aid for aid, parts in by_art_sample.items() if is_mojibake_text(" ".join(parts))
+    }
+    clean_chunks = [c for c in chunks if c.artifact_id not in mojibake_aids]
+
     sections = _group_chunks_for_raptor(
-        chunks, max_sections_per_book=max(settings.max_sections, 80)
+        clean_chunks, max_sections_per_book=max(settings.max_sections, 80)
     )
     if section_filter:
         wanted = {s.strip() for s in section_filter if s.strip()}
@@ -923,7 +1006,9 @@ def summarize_raptor(
     existing = store.get_summary_node_ids()
     records: list[SummaryNodeRecord] = []
     children: dict[str, list[SummaryNodeRecord]] = defaultdict(list)
-    errors: list[dict[str, str]] = []
+    errors: list[dict[str, str]] = [
+        {"summary_id": aid, "error": "skipped_mojibake_text"} for aid in sorted(mojibake_aids)
+    ]
     skipped = 0
 
     used_model = str(getattr(llm_client, "model", "") or "")
@@ -989,6 +1074,8 @@ def summarize_raptor(
                         if n.embedding_blob
                     ]
                 ),
+                model_name=used_model,
+                effort=used_effort,
             )
         )
 

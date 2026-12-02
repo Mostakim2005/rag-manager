@@ -865,3 +865,90 @@ def test_raptor_uniform_density_scales_with_book_size() -> None:
     assert 12 <= len(large) <= 22
     assert len(large) > len(small) * 4
     assert large[-1][0][1].endswith("-200")
+
+
+def test_epub_single_chapter_split_and_mojibake_guard(tmp_path: Path) -> None:
+    from rag_manager.db import GraphChunk
+    from rag_manager.graph import (
+        SummarizerConfig,
+        _group_chunks_for_raptor,
+        is_mojibake_text,
+        summarize_raptor,
+    )
+    from rag_manager.kg_pipeline import KgPipelineManager
+
+    # Oversized single-chapter EPUB must split into uniform Part 1..Part N sections
+    epub_chunks = [
+        GraphChunk(
+            chunk_id=f"ec_{i}",
+            artifact_id="art_epub",
+            xref_id="xref_epub",
+            title="Teach Yourself EE",
+            chapter="Teach Yourself EE",
+            text_content="A" * 5000,
+            content_hash=f"eh{i}",
+        )
+        for i in range(12)
+    ]
+    sections = _group_chunks_for_raptor(epub_chunks, target_chars_per_section=24_000)
+    assert len(sections) == 3
+    assert [label for (_, label), _ in sections] == [
+        "Teach Yourself EE (Part 1)",
+        "Teach Yourself EE (Part 2)",
+        "Teach Yourself EE (Part 3)",
+    ]
+    assert SummarizerConfig().max_chars_per_section == 24_000
+
+    # Mojibake detection skips garbled PDFs cleanly
+    garbled = "¤¥ª½¨Æ·½·¨ß ‹ª³ß\xad¨·º·ªº –Œ—fi‘¤” ÔÛË ×º ±²ª ±º ¨¸ª ¥·¹¸¨ æ´¥æ " * 10
+    clean = "Ohm's law states that current through a conductor is proportional to voltage. " * 10
+    assert is_mojibake_text(garbled) is True
+    assert is_mojibake_text(clean) is False
+
+    svc = _make_service(tmp_path)
+    try:
+        svc.store.upsert_artifact(
+            ArtifactPayload(
+                xref_id="xref_moji",
+                source_app="books",
+                source_uri="file:///moji.pdf",
+                title="Broken Font PDF",
+                author="Unknown",
+                file_path=tmp_path / "moji.pdf",
+                content_hash="hm1",
+                chunks=[
+                    ChunkInput(
+                        chunk_index=0,
+                        modality="text",
+                        text_content=garbled,
+                        page_number=1,
+                        chapter="Page 1",
+                    )
+                ],
+            ),
+            embeddings=[[0.1, 0.2, 0.3, 0.4]],
+            embedding_model="embeddinggemma-2:440m",
+        )
+        mgr = KgPipelineManager(svc)
+        books = mgr.list_books()
+        assert books[0]["text_quality"] == "mojibake"
+        assert books[0]["next_stage"] == "needs_reextract_mojibake"
+
+        class _NoCallLLM:
+            model = "test"
+            reasoning_effort = "none"
+
+            def extract(self, chunk: object, *, max_concepts: int) -> object:
+                raise AssertionError("Should not be called")
+
+            def summarize(self, title: str, text: str) -> str:
+                raise AssertionError("Should not summarize mojibake text")
+
+            def close(self) -> None:
+                return None
+
+        res = summarize_raptor(svc.store, _NoCallLLM())  # type: ignore[arg-type]
+        assert res["summaries_written"] == 0
+        assert res["errors"] and res["errors"][0]["error"] == "skipped_mojibake_text"
+    finally:
+        svc.close()

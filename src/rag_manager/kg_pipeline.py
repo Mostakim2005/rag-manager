@@ -18,6 +18,7 @@ from rag_manager.graph import (
     _group_chunks_for_raptor,
     build_harness_prompt,
     detect_local_harnesses,
+    is_mojibake_text,
 )
 from rag_manager.service import RagService
 
@@ -263,6 +264,12 @@ class KgPipelineManager:
                     """
                 ).fetchall():
                     onto_by_art[str(r["artifact_id"])] = int(r["cnt"])
+            sample_by_art: dict[str, list[str]] = {}
+            for r in conn.execute(
+                "SELECT artifact_id, text_content FROM chunks "
+                "WHERE modality = 'text' AND chunk_index < 15"
+            ).fetchall():
+                sample_by_art.setdefault(str(r["artifact_id"]), []).append(str(r["text_content"]))
             out: list[dict[str, Any]] = []
             for r in rows:
                 aid = str(r["artifact_id"])
@@ -273,7 +280,17 @@ class KgPipelineManager:
                 onto_n = onto_by_art.get(aid, 0)
                 s3 = raptor_n > 0
                 s4 = onto_n > 0
-                if not s1:
+                if not s0:
+                    text_quality = "no_text"
+                elif is_mojibake_text(" ".join(sample_by_art.get(aid, []))):
+                    text_quality = "mojibake"
+                else:
+                    text_quality = "ok"
+                if text_quality == "mojibake":
+                    nxt = "needs_reextract_mojibake"
+                elif text_quality == "no_text":
+                    nxt = "needs_ocr_no_text"
+                elif not s1:
                     nxt = "stage_1_structural"
                 elif not s3:
                     nxt = "stage_3_raptor"
@@ -286,12 +303,13 @@ class KgPipelineManager:
                         "artifact_id": aid,
                         "title": str(r["title"]),
                         "text_chunks": txt,
+                        "text_quality": text_quality,
                         "raptor_nodes": raptor_n,
                         "ontology_done": onto_n,
                         "stages": {
                             "s0_embedded": s0,
                             "s1_structural": s1,
-                            "s2_reranker_ready": s0,
+                            "s2_reranker_ready": s0 and text_quality == "ok",
                             "s3_raptor": s3,
                             "s4_ontology": s4,
                             "s5_hipporag_ready": s1 or s4,
