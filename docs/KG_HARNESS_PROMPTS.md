@@ -12,7 +12,7 @@ STAGE = "summary_ontology"           # "raptor" (Stage 3) OR "summary_ontology" 
 HARNESS = "freebuff"                 # slug-case: e.g. "deepseek-harness" | "opencode" | "freebuff" | "command-code" | "antigravity"
 MODEL = "deepseek-v4.1-flash"        # slug-case model label
 EFFORT = "high"                      # "none" | "low" | "medium" | "high"
-BOOKS_PER_RUN = 5                    # Number of books to process in this session (e.g. 1, 5, 10, or 95)
+BOOKS_PER_RUN = 1                    # Number of books to process in this session (e.g. 1, 5, 10, or 95)
 MAX_SECTIONS = 80                    # Stage 3 only: uniform density (~6-8 small, ~15-25 medium, ~40-75 large)
 === END EDIT BLOCK ===
 
@@ -51,6 +51,16 @@ Loop up to `BOOKS_PER_RUN` books, ONE BOOK AT A TIME (commit after EVERY book so
    - `uv run rag-manager kg-verify --stage <STAGE> --sample 5`
    - If `STAGE == "summary_ontology"`, also verify 0 invalid concept `type`s and 0 `source_chunk_id IS NULL` edges were written in this run.
 ```
+
+---
+
+## Tested Models
+
+| `harness:model` | `effort` | Stage 3 (`raptor`) | Stage 4 (`summary_ontology`) |
+| :--- | :--- | :--- | :--- |
+| `freebuff:deepseek-v4.1-flash` | `high` | Pass | Pass (with strict schema/weight guardrails) |
+| `opencode:hy-4-flash` | `high` | Pass | Not yet tested |
+| `antigravity:gemini-4-hydrogen` | `medium` | — | Pass |
 
 ---
 
