@@ -8,35 +8,48 @@ Use this prompt inside **any agent harness** (`deepseek-harness`, `opencode`, `f
 
 ```text
 === CHANGE ONLY THIS BLOCK ===
-STAGE = "raptor"                     # "raptor" (Stage 3) OR "summary_ontology" (Stage 4)
-HARNESS = "freebuff"         # slug-case: e.g. "deepseek-harness" | "opencode" | "freebuff" | "command-code" | "antigravity"
+STAGE = "summary_ontology"           # "raptor" (Stage 3) OR "summary_ontology" (Stage 4)
+HARNESS = "freebuff"                 # slug-case: e.g. "deepseek-harness" | "opencode" | "freebuff" | "command-code" | "antigravity"
 MODEL = "deepseek-v4.1-flash"        # slug-case model label
 EFFORT = "high"                      # "none" | "low" | "medium" | "high"
-BOOKS_PER_RUN = 5                    # Number of books to process in this session (e.g. 5, 10, or 95 for all)
-MAX_SECTIONS = 80                    # uniform density (~6-8 small books, ~15-25 medium, ~40-75 large)
+BOOKS_PER_RUN = 5                    # Number of books to process in this session (e.g. 1, 5, 10, or 95)
+MAX_SECTIONS = 80                    # Stage 3 only: uniform density (~6-8 small, ~15-25 medium, ~40-75 large)
 === END EDIT BLOCK ===
 
 Work inside C:\Users\kazir\Documents\Agentic Harness\RAG Manager.
 DO NOT call CLIProxyAPI, Ollama, or any external LLM API — YOU (the active model in this harness) generate the summaries or ontology yourself and write them directly into SQLite using RAG Manager's Python store.
 Ensure RAG Manager (:27130) is stopped so you respect SQLite WAL single-writer safety.
-Always store `model_name = f"{HARNESS}:{MODEL}"` in lowercase slug-case.
+Always store `model_name = f"{HARNESS}:{MODEL}"` in lowercase slug-case and `effort = EFFORT`.
 
 Loop up to `BOOKS_PER_RUN` books, ONE BOOK AT A TIME (commit after EVERY book so progress is 100% resumable):
 1. Query the next unprocessed book via `RagService(RagConfig.from_environment())` + `KgPipelineManager(svc).list_books()`:
-   - For STAGE == "raptor": pick the next book with `raptor_nodes == 0 and text_quality == "ok"` (preferring STEM/EE/Physics/Math/CS/Biology books with `text_chunks >= 200` first, then all remaining clean books; automatically skip `"mojibake"` / `"no_text"` books).
-   - For STAGE == "summary_ontology": pick the next book with `raptor_nodes > 0 and ontology_done == 0`.
+   - If `STAGE == "raptor"`: pick the next book with `raptor_nodes == 0 and text_quality == "ok"` (preferring STEM/EE/Physics/Math/CS/Biology books with `text_chunks >= 200` first, then remaining clean books; skip `"mojibake"` / `"no_text"`).
+   - If `STAGE == "summary_ontology"`: pick the next book with `raptor_nodes > 0 and ontology_done == 0`.
    - If none remain, stop the loop and report "All books complete!".
 2. Load that book's inputs:
-   - STAGE == "raptor": `_group_chunks_for_raptor(store.iter_graph_chunks(artifact_id=aid, include_embeddings=True), max_sections_per_book=MAX_SECTIONS)`.
-   - STAGE == "summary_ontology": `store.iter_summary_nodes(artifact_id=aid, level=0)`.
+   - If `STAGE == "raptor"`: `_group_chunks_for_raptor(store.iter_graph_chunks(artifact_id=aid, include_embeddings=True), max_sections_per_book=MAX_SECTIONS)`.
+   - If `STAGE == "summary_ontology"`: `store.iter_summary_nodes(artifact_id=aid, level=0)`.
 3. Generate the output YOURSELF (no external API calls):
-   - STAGE == "raptor": for each section (capped at 24,000 chars), write a crisp 4–6 sentence plain-text conceptual summary preserving key terms, definitions, formulas, and prerequisite ideas (no Markdown). Then write 1 consolidated Level-1 book summary.
-   - STAGE == "summary_ontology": for each L0 summary, extract canonical concepts + directed edges STRICTLY using only these 6 relations: `PREREQUISITE_OF`, `DERIVED_FROM`, `ANALOGY_OF`, `CONTRASTS_WITH`, `SPECIAL_CASE_OF`, `APPLIES_TO` (zero biographical/publisher trivia).
+   - If `STAGE == "raptor"`: for each section (capped at 24,000 chars), write a crisp 4–6 sentence plain-text conceptual summary preserving key terms, definitions, formulas, and prerequisite ideas (no Markdown). Then write 1 consolidated Level-1 book summary.
+   - If `STAGE == "summary_ontology"`: for each L0 summary `node`, extract ~3–6 canonical concepts and directed edges with these strict guardrails:
+     * Concept `type` MUST be strictly one of `{"entity", "concept", "theme", "method", "skill"}` — NEVER invent custom types like `process`, `structure`, `theory`, `technique`, `disorder`, or `phenomenon`.
+     * Reuse canonical concept names across summaries in the book (avoid duplicate synonyms like `Neuroplasticity` vs `Neural Plasticity`), give each a crisp 1-sentence `summary`, and include ZERO biographical, contributor, or publisher trivia.
+     * Edge `relation` MUST be strictly one of the 6 `LEARNING_RELATIONS`:
+       - `PREREQUISITE_OF`: understanding `source` is required BEFORE learning `target` (never use for biological causes, disease risk factors, or anatomical parts).
+       - `DERIVED_FROM`: `target` follows logically or mathematically from `source` (check direction carefully).
+       - `ANALOGY_OF`: `source` and `target` share structural/conceptual similarity.
+       - `CONTRASTS_WITH`: `source` and `target` are importantly contrasted or opposed.
+       - `SPECIAL_CASE_OF`: `source` is a narrower taxonomic subtype of `target` (never use for anatomical "part of").
+       - `APPLIES_TO`: `source` (law, method, concept, tool) is applied to `target`.
+     * Calibrate `weight` in `[0.70, 1.00]` (`0.95` core direct link, `0.85–0.90` standard link, `0.75–0.80` secondary link — do not emit flat `1.0` for everything).
+     * ALWAYS set `source_chunk_id=node.summary_id` on every `ConceptEdgeRecord` (NEVER leave `source_chunk_id=None`).
 4. Commit IMMEDIATELY after this book finishes:
-   - STAGE == "raptor": `store.upsert_summary_nodes(records)` with `embedding_blob=_mean_embedding(...)`, `model_name=f"{HARNESS}:{MODEL}"`, `effort=EFFORT`.
-   - STAGE == "summary_ontology": `store.apply_graph_extraction(concepts, edges, [], [])` + `store.record_summary_extraction_state([ExtractionStateRecord(summary_id, sha256(summary_text), "summary_ontology", model_name=f"{HARNESS}:{MODEL}", effort=EFFORT), ...])`.
-   - Append 1 JSON line to `data/kg_model_bench.jsonl` and print a live ASCII progress line `[####------] X/BOOKS_PER_RUN | <book title> (written=N)`.
-5. Immediately move to the next book until `BOOKS_PER_RUN` is reached, then run `uv run rag-manager kg-verify --stage <STAGE> --sample 5` at the end.
+   - If `STAGE == "raptor"`: `store.upsert_summary_nodes(records)` with `embedding_blob=_mean_embedding(...)`, `model_name=f"{HARNESS}:{MODEL}"`, `effort=EFFORT`.
+   - If `STAGE == "summary_ontology"`: `store.apply_graph_extraction(concepts, edges, [], [])` + `store.record_summary_extraction_state([ExtractionStateRecord(node.summary_id, sha256(node.summary_text), "summary_ontology", model_name=f"{HARNESS}:{MODEL}", effort=EFFORT) for node in nodes])`.
+   - Append 1 JSON line to `data/kg_model_bench.jsonl` (including `stage`, `harness`, `model`, `effort`, `book`, `artifact_id`, and counts + `input_chars`/`output_chars` for `summary_ontology` or `items_written`/`l0`/`l1` for `raptor`) and print a live ASCII progress line `[####------] X/BOOKS_PER_RUN | <book title> (written=N)`.
+5. Immediately move to the next book until `BOOKS_PER_RUN` is reached, then run:
+   - `uv run rag-manager kg-verify --stage <STAGE> --sample 5`
+   - If `STAGE == "summary_ontology"`, also verify 0 invalid concept `type`s and 0 `source_chunk_id IS NULL` edges were written in this run.
 ```
 
 ---
