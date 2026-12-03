@@ -50,6 +50,9 @@ Loop up to `BOOKS_PER_RUN` books, ONE BOOK AT A TIME (commit after EVERY book so
 5. Immediately move to the next book until `BOOKS_PER_RUN` is reached, then run:
    - `uv run rag-manager kg-verify --stage <STAGE> --sample 5`
    - If `STAGE == "summary_ontology"`, also verify 0 invalid concept `type`s and 0 `source_chunk_id IS NULL` edges were written in this run.
+6. Diagnostic escalation (ONLY if something looks broken — bad/mojibake Stage 0 text or embeddings, missing/corrupt Stage 3 RAPTOR summaries, or Stage 4 schema/density anomalies):
+   - Run `uv run python scripts/kg_diagnose.py --stage <embedding|raptor|summary_ontology|all> --artifact-id <aid> --note "<brief description of what looked wrong>"`
+   - This writes a compact read-only Markdown diagnostic report directly to `%USERPROFILE%\Downloads\rag-manager-kg-diagnostic-*.md` (never inside the repo) so you or another agent can inspect and fix the root cause.
 ```
 
 ---
@@ -60,12 +63,14 @@ Loop up to `BOOKS_PER_RUN` books, ONE BOOK AT A TIME (commit after EVERY book so
 | :--- | :--- | :--- | :--- |
 | `freebuff:deepseek-v4.1-flash` | `high` | Pass | Pass (with strict schema/weight guardrails) |
 | `opencode:hy-4-flash` | `high` | Pass | Not yet tested |
-| `antigravity:gemini-4-hydrogen` | `medium` | — | Pass |
+| `antigravity:gemini-4-hydrogen` | `medium` | — | Pass (3.62 edges/L0, 80% main component) |
+| `antigravity:gemini-4-hydrogen` | `low` | Pass | Pass schema, **under-extracts** (~1.09 edges/L0; prefer `medium`) |
 
 ---
 
-## Quick Verification Commands
+## Quick Verification & Diagnostic Commands
 
 * **Check KG coverage & CLIProxyAPI models:** `uv run rag-manager kg-status --json`
 * **Verify 5 random Stage 3 RAPTOR summaries (with `model_name` & `effort`):** `uv run rag-manager kg-verify --stage raptor --sample 5`
 * **Verify Stage 4 Learning-Ontology edges:** `uv run rag-manager kg-verify --stage summary_ontology --sample 5`
+* **Generate Downloads diagnostic report (Stages 0 / 3 / 4):** `uv run python scripts/kg_diagnose.py --stage all --note "<reason>"`
