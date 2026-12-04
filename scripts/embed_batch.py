@@ -1,0 +1,159 @@
+"""Resumable Stage 0 -> Stage 1 batch embedding runner with KG handoff.
+
+Reads a JSON manifest produced by ``scripts/select_books.py --out <manifest.json>``,
+checks Ollama health first, skips any already-embedded books, embeds sequentially via
+``rag-manager ingest-book --images none --profile cool`` (which automatically triggers
+Stage 1 structural extraction and forwards to :27130 if running), logs progress to
+``data/embed_batch_log.jsonl``, and prints the exact Stage 3 / Stage 4 next steps.
+
+Usage:
+  uv run python scripts/embed_batch.py --manifest data/book_batch.json
+  uv run python scripts/embed_batch.py --manifest data/book_batch.json --limit 5 --profile cool
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import subprocess
+import sys
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from rag_manager.config import RagConfig
+from rag_manager.service import RagService
+
+
+def _progress_bar(done: int, total: int, width: int = 10) -> str:
+    filled = int(round(width * done / max(1, total)))
+    return "#" * filled + "-" * (width - filled)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Embed shortlisted books for Stage 0 -> Stage 1.")
+    parser.add_argument("--manifest", required=True, help="JSON manifest from select_books.py.")
+    parser.add_argument("--profile", choices=("cool", "balanced"), default="cool")
+    parser.add_argument("--images", choices=("none", "auto", "all"), default="none")
+    parser.add_argument("--limit", type=int, default=0, help="Optional cap for this session.")
+    parser.add_argument("--json", action="store_true", dest="as_json")
+    args = parser.parse_args()
+
+    manifest_path = Path(args.manifest)
+    if not manifest_path.is_file():
+        print(json.dumps({"ok": False, "error": f"Manifest not found: {manifest_path}"}))
+        return 2
+
+    payload = json.loads(manifest_path.read_text(encoding="utf-8"))
+    candidates: list[dict[str, Any]] = list(payload.get("selected") or [])
+    if args.limit > 0:
+        candidates = candidates[: args.limit]
+
+    svc = RagService(RagConfig.from_environment())
+    try:
+        health = svc.embedder.health()
+        if not health.reachable:
+            msg = f"Ollama offline at {svc.config.ollama_url}; start Ollama first."
+            print(json.dumps({"ok": False, "error": msg}))
+            return 3
+        indexed_by_path = svc.store.get_indexed_books_by_path()
+    finally:
+        svc.close()
+
+    total = len(candidates)
+    done = skipped = failed = 0
+    results: list[dict[str, Any]] = []
+    log_path = Path("data/embed_batch_log.jsonl")
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+
+    for idx, item in enumerate(candidates, 1):
+        fp = str(item.get("file_path") or "")
+        title = str(item.get("title") or Path(fp).stem)
+        if fp.lower() in indexed_by_path:
+            skipped += 1
+            if not args.as_json:
+                print(
+                    f"[{_progress_bar(idx, total)}] {idx}/{total} | SKIP (already indexed): {title}"
+                )
+            continue
+
+        cmd = [
+            sys.executable,
+            "-m",
+            "rag_manager.cli",
+            "ingest-book",
+            fp,
+            "--images",
+            args.images,
+            "--profile",
+            args.profile,
+            "--json",
+        ]
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        entry: dict[str, Any] = {
+            "timestamp": datetime.now(UTC).isoformat(),
+            "title": title,
+            "file_path": fp,
+            "profile": args.profile,
+            "images": args.images,
+            "returncode": proc.returncode,
+        }
+        try:
+            parsed = json.loads(proc.stdout.strip().splitlines()[-1]) if proc.stdout.strip() else {}
+        except json.JSONDecodeError:
+            parsed = {"raw_stdout": proc.stdout[-400:], "raw_stderr": proc.stderr[-400:]}
+        entry["response"] = parsed
+
+        if proc.returncode == 0 and parsed.get("ok"):
+            done += 1
+            res_obj = parsed.get("result", {})
+            if not args.as_json:
+                print(
+                    f"[{_progress_bar(idx, total)}] {idx}/{total} | {title} "
+                    f"(status={res_obj.get('status')}, chunks={res_obj.get('chunk_count')})"
+                )
+        else:
+            failed += 1
+            if not args.as_json:
+                print(
+                    f"[{_progress_bar(idx, total)}] {idx}/{total} | FAILED: {title} "
+                    f"({parsed.get('error', proc.stderr[-160:])})"
+                )
+
+        with log_path.open("a", encoding="utf-8", newline="\n") as fh:
+            fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        results.append(entry)
+
+    summary = {
+        "ok": failed == 0,
+        "manifest": str(manifest_path),
+        "total": total,
+        "embedded_now": done,
+        "skipped_existing": skipped,
+        "failed": failed,
+        "next_steps": [
+            "uv run python scripts/kg_diagnose.py --stage embedding",
+            "uv run rag-manager kg-status --json",
+            "Stage 3 (RAPTOR): use docs/KG_HARNESS_PROMPTS.md (STAGE='raptor') "
+            "or uv run python cache/kg_harness.py list",
+            "Stage 4 (Ontology): use docs/KG_HARNESS_PROMPTS.md (STAGE='summary_ontology') "
+            "+ data/_kg4_commit.py",
+        ],
+    }
+    if args.as_json:
+        print(json.dumps(summary, ensure_ascii=False))
+    else:
+        print(
+            f"\nBatch finished: embedded={done}, skipped={skipped}, failed={failed}. "
+            f"Log: {log_path}"
+        )
+        if failed > 0:
+            print("Anomaly detected -> run: uv run python scripts/kg_diagnose.py --stage embedding")
+        print("Next KG steps:")
+        for step in summary["next_steps"][1:]:
+            print(f"  - {step}")
+    return 0 if failed == 0 else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

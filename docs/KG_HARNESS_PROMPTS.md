@@ -70,6 +70,7 @@ Loop up to `BOOKS_PER_RUN` books, ONE BOOK AT A TIME (commit after EVERY book so
 
 ## Quick Verification & Diagnostic Commands
 
+* **Shortlist & embed Stage 0→1 books first:** see `docs/BOOK_SELECTION_CRITERIA.md` (`scripts/select_books.py` -> `scripts/embed_batch.py`)
 * **Check KG coverage & CLIProxyAPI models:** `uv run rag-manager kg-status --json`
 * **Verify 5 random Stage 3 RAPTOR summaries (with `model_name` & `effort`):** `uv run rag-manager kg-verify --stage raptor --sample 5`
 * **Verify Stage 4 Learning-Ontology edges:** `uv run rag-manager kg-verify --stage summary_ontology --sample 5`
