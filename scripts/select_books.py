@@ -37,7 +37,7 @@ TrackName = Literal["all", "fast-epub", "foundations", "ee-physics", "exam"]
 _NON_CONCEPTUAL_RE = re.compile(
     r"\b(?:question\s*bank|test\s*paper|suggestions?|syllabus|program\s*brochure|"
     r"prospectus|shuchipotro|course\s*calendar|course\s*list|courselist|mcqs?|viva|"
-    r"solution\s*manual|answer\s*key|formula\s*sheet|past\s*papers?|model\s*test)\b",
+    r"solution\s*manual|solutions|answer\s*key|formula\s*sheet|past\s*papers?|model\s*test)\b",
     re.IGNORECASE,
 )
 _ELEMENTARY_RE = re.compile(
@@ -46,7 +46,8 @@ _ELEMENTARY_RE = re.compile(
 )
 _ADVANCED_RE = re.compile(
     r"\b(?:graduate|phd|monograph|quantum\s+field\s+theory|solid\s+state\s+physics|"
-    r"rf\s+engineering|vlsi|advanced\s+electrodynamics|jackson|peskin)\b",
+    r"rf\s+engineering|vlsi|advanced\s+electrodynamics|applied\s+electromagnetics|"
+    r"power\s+system\s+analysis|jackson|peskin)\b",
     re.IGNORECASE,
 )
 _FOUNDATION_SERIES_RE = re.compile(

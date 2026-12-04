@@ -107,10 +107,13 @@ def main() -> int:
         if proc.returncode == 0 and parsed.get("ok"):
             done += 1
             res_obj = parsed.get("result", {})
+            chunks_n = res_obj.get("total_chunks")
+            if chunks_n is None:
+                chunks_n = res_obj.get("chunk_count")
             if not args.as_json:
                 print(
                     f"[{_progress_bar(idx, total)}] {idx}/{total} | {title} "
-                    f"(status={res_obj.get('status')}, chunks={res_obj.get('chunk_count')})"
+                    f"(status={res_obj.get('status')}, chunks={chunks_n})"
                 )
         else:
             failed += 1
