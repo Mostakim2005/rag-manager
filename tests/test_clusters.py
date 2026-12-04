@@ -31,6 +31,7 @@ from rag_manager.db import (
     SummaryNodeRecord,
 )
 from rag_manager.embedder import OllamaMultimodalClient
+from rag_manager.kg_pipeline import KgPipelineManager
 from rag_manager.server import create_app
 from rag_manager.service import RagService
 from rag_manager.xref import ArtifactPayload, ChunkInput
@@ -286,6 +287,12 @@ def test_cluster_isolation_across_hybrid_graph_associative_and_summary(tmp_path:
         )
         assert r_legacy.status_code == 200
         assert len(r_legacy.json()["hits"]) == 3
+        # 5. KgPipelineManager.list_books exposes domain and cluster metadata
+        listed = {b["title"]: b for b in KgPipelineManager(svc).list_books()}
+        assert listed["Physics Equilibrium"]["domain"] == "Physics"
+        assert listed["Physics Equilibrium"]["cluster"] == "academic"
+        assert listed["Mental Equilibrium"]["cluster"] == "cognition"
+        assert listed["Market Equilibrium"]["cluster"] == "general"
     finally:
         svc.close()
 

@@ -12,6 +12,7 @@ STAGE = "summary_ontology"           # "raptor" (Stage 3) OR "summary_ontology" 
 HARNESS = "freebuff"                 # slug-case: e.g. "deepseek-harness" | "opencode" | "freebuff" | "command-code" | "antigravity"
 MODEL = "deepseek-v4.1-flash"        # slug-case model label
 EFFORT = "high"                      # "none" | "low" | "medium" | "high"
+CLUSTER = ""                         # Optional: "academic" | "cognition" | "general" | "academic,cognition" | "" (all)
 BOOKS_PER_RUN = 1                    # Number of books to process in this session (e.g. 1, 5, 10, or 95)
 MAX_SECTIONS = 80                    # Stage 3 only: uniform density (~6-8 small, ~15-25 medium, ~40-75 large)
 === END EDIT BLOCK ===
@@ -22,9 +23,9 @@ Ensure RAG Manager (:27130) is stopped so you respect SQLite WAL single-writer s
 Always store `model_name = f"{HARNESS}:{MODEL}"` in lowercase slug-case and `effort = EFFORT`.
 
 Loop up to `BOOKS_PER_RUN` books, ONE BOOK AT A TIME (commit after EVERY book so progress is 100% resumable):
-1. Query the next unprocessed book via `RagService(RagConfig.from_environment())` + `KgPipelineManager(svc).list_books()`:
-   - If `STAGE == "raptor"`: pick the next book with `raptor_nodes == 0 and text_quality == "ok"` (preferring STEM/EE/Physics/Math/CS/Biology books with `text_chunks >= 200` first, then remaining clean books; skip `"mojibake"` / `"no_text"`).
-   - If `STAGE == "summary_ontology"`: pick the next book with `raptor_nodes > 0 and ontology_done == 0`.
+1. Query the next unprocessed book via `RagService(RagConfig.from_environment())` + `KgPipelineManager(svc).list_books()` (filtering to `CLUSTER` via `parse_cluster_filter(CLUSTER or None)` when non-empty):
+   - If `STAGE == "raptor"`: pick the next book with `raptor_nodes == 0 and text_quality == "ok"` (preferring cluster order `academic` -> `cognition` -> `general` with `text_chunks >= 200` first, then remaining clean books; skip `"mojibake"` / `"no_text"`).
+   - If `STAGE == "summary_ontology"`: pick the next book with `raptor_nodes > 0 and ontology_done == 0` (also respecting `CLUSTER` if set).
    - If none remain, stop the loop and report "All books complete!".
 2. Load that book's inputs:
    - If `STAGE == "raptor"`: `_group_chunks_for_raptor(store.iter_graph_chunks(artifact_id=aid, include_embeddings=True), max_sections_per_book=MAX_SECTIONS)`.
@@ -51,7 +52,7 @@ Loop up to `BOOKS_PER_RUN` books, ONE BOOK AT A TIME (commit after EVERY book so
    - `uv run rag-manager kg-verify --stage <STAGE> --sample 5`
    - If `STAGE == "summary_ontology"`, also verify 0 invalid concept `type`s and 0 `source_chunk_id IS NULL` edges were written in this run.
 6. Diagnostic escalation (ONLY if something looks broken — bad/mojibake Stage 0 text or embeddings, missing/corrupt Stage 3 RAPTOR summaries, or Stage 4 schema/density anomalies):
-   - Run `uv run python scripts/kg_diagnose.py --stage <embedding|raptor|summary_ontology|all> --artifact-id <aid> --note "<brief description of what looked wrong>"`
+   - Run `uv run python scripts/kg_diagnose.py --stage <embedding|raptor|summary_ontology|all> --cluster "<CLUSTER>" --artifact-id <aid> --note "<brief description of what looked wrong>"`
    - This writes a compact read-only Markdown diagnostic report directly to `%USERPROFILE%\Downloads\rag-manager-kg-diagnostic-*.md` (never inside the repo) so you or another agent can inspect and fix the root cause.
 ```
 

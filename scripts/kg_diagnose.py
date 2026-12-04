@@ -21,6 +21,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from rag_manager.clusters import parse_cluster_filter
 from rag_manager.config import RagConfig
 from rag_manager.graph import LEARNING_RELATIONS
 from rag_manager.kg_pipeline import KgPipelineManager
@@ -109,8 +110,12 @@ def _diagnose_stage0(
         """,
         params,
     ).fetchall()
+    cluster_counts = Counter(str(b.get("cluster") or "general") for b in scoped)
+    domain_counts = Counter(str(b.get("domain") or "Unknown") for b in scoped if b.get("domain"))
     return {
         "books_scanned": len(scoped),
+        "clusters": dict(cluster_counts),
+        "top_domains": [{"domain": k, "books": v} for k, v in domain_counts.most_common(12)],
         "no_text_books": no_text,
         "mojibake_books": mojibake,
         "bad_embedding_chunks": [dict(r) for r in bad_blobs],
@@ -362,6 +367,7 @@ def _render_markdown(
     *,
     db_path: Path,
     stage: str,
+    cluster: str | None,
     artifact_id: str | None,
     note: str | None,
 ) -> str:
@@ -370,7 +376,10 @@ def _render_markdown(
         "",
         f"- **Generated (UTC):** `{report['generated_at']}`",
         f"- **Database:** `{db_path}` ({report['db_size_mb']} MB)",
-        f"- **Scope:** stage=`{stage}`, artifact_id=`{artifact_id or 'ALL'}`",
+        (
+            f"- **Scope:** stage=`{stage}`, cluster=`{cluster or 'all'}`, "
+            f"artifact_id=`{artifact_id or 'ALL'}`"
+        ),
     ]
     if note:
         lines.append(f"- **Agent Note:** {note}")
@@ -381,12 +390,11 @@ def _render_markdown(
         lines.extend(
             [
                 "### Stage 0 (Text & Embeddings)",
-                (
-                    f"- Books scanned: `{s0['books_scanned']}` | "
-                    f"`no_text`: `{len(s0['no_text_books'])}` | "
-                    f"`mojibake`: `{len(s0['mojibake_books'])}` | "
-                    f"Bad embedding chunks: `{len(s0['bad_embedding_chunks'])}`"
-                ),
+                f"- Books scanned: `{s0['books_scanned']}` | "
+                f"`no_text`: `{len(s0['no_text_books'])}` | "
+                f"`mojibake`: `{len(s0['mojibake_books'])}` | "
+                f"Bad embedding chunks: `{len(s0['bad_embedding_chunks'])}`",
+                f"- Clusters: `{s0.get('clusters', {})}`",
                 f"- Embedding models: `{s0['embedding_models']}`",
             ]
         )
@@ -476,15 +484,24 @@ def main() -> int:
         choices=("all", "embedding", "raptor", "summary_ontology"),
         default="all",
     )
+    parser.add_argument(
+        "--cluster",
+        default="",
+        help="Optional topic cluster filter: academic, cognition, general, or comma list.",
+    )
     parser.add_argument("--artifact-id", default=None)
     parser.add_argument("--note", default=None, help="Optional anomaly note from the active model.")
     parser.add_argument("--out", default=None, help="Override Markdown report output path.")
     parser.add_argument("--json", action="store_true", dest="as_json")
     args = parser.parse_args()
 
+    allowed_clusters = parse_cluster_filter(args.cluster or None)
     svc = RagService(RagConfig.from_environment())
     mgr = KgPipelineManager(svc)
     books = mgr.list_books()
+    if allowed_clusters is not None:
+        allowed_set = set(allowed_clusters)
+        books = [b for b in books if str(b.get("cluster") or "general").lower() in allowed_set]
     db_path = svc.store.db_path
     db_size_mb = round(db_path.stat().st_size / (1024 * 1024), 2) if db_path.exists() else 0.0
 
@@ -512,6 +529,7 @@ def main() -> int:
             report,
             db_path=db_path,
             stage=args.stage,
+            cluster=args.cluster or None,
             artifact_id=args.artifact_id,
             note=args.note,
         ),

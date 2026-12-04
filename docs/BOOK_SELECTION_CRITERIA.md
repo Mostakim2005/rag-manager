@@ -1,10 +1,10 @@
 # Book Selection Criteria & 6-Stage Pipeline Guide (`BOOK_SELECTION_CRITERIA.md`)
-> **1-Line Summary:** Defines the Grade 10 to 1st-year university/engineering conceptual selection criteria, text-layer quality filters, and operational split across Stages 0–5 (plus deferred image backfill) for `RAG Manager`.
+> **1-Line Summary:** Defines the Grade 10 to 1st-year university/engineering conceptual selection criteria, 3-cluster domain groupings (`academic`, `cognition`, `general`), text-layer quality filters, and operational split across Stages 0–5 for `RAG Manager`.
 
 ### [CRITERIA: Grade-10-To-First-Year-Conceptual-Rebuild] | Aliases: book selection, difficulty band, grade 10, first year university, engineering foundations, relearning
 > **1-Line Summary:** Select books that rebuild broad conceptual mastery and structured thinking from Grade 10 (IGCSE/O-Level) through A-Level and 1st-year university/engineering—excluding elementary primers and 2nd-year+/graduate specialist texts.
 
-* **Learner Context & Goal:** Rebuilding, retrieving, and reworking a broad conceptual knowledge base and analytical thinking habit after years away from formal study. Priority goes to books that build **intuition, mental models, core terminology, and foundational problem-solving** across STEM, computing, reasoning, and everyday literacy.
+* **Learner Context & Goal:** Rebuilding, retrieving, and reworking a broad conceptual knowledge base and analytical thinking habit after years away from formal study. Priority goes to books that build **intuition, mental models, core terminology, and foundational problem-solving** across STEM, computing, reasoning, human behaviour, and world/society literacy organized into three searchable clusters (`academic`, `cognition`, `general`).
 * **Target Difficulty Band:**
   * **Lower Bound — Grade 10 (IGCSE / O-Level / High School):** Must assume at least secondary-school maturity. **Exclude** elementary/middle-school books (Grades 1–8, KS3, "for Kids", basic arithmetic).
   * **Sweet Spot — Grade 10 → Grade 12 (A-Level / Pre-University) → 1st-Year University / Introductory Engineering:** Self-teaching guides (*Demystified*, *Wiley Self-Teaching Guides*, *Schaum's Outlines*, *Head First*, *For Dummies*, *Cartoon/Manga Guides*, *MIT Press Essential Knowledge*, *A Very Short Introduction*), IGCSE/A-Level core textbooks, 1st-year undergraduate intros (e.g., calculus, linear algebra, introductory physics/chemistry/biology, digital logic, programming basics), and foundational critical/systems thinking classics.
@@ -23,7 +23,7 @@
 
 | Stage | Name | Automation Status | Trigger / Mechanism | Code Anchor |
 | :--- | :--- | :--- | :--- | :--- |
-| **Stage 0** | Multimodal / Text Embedding (`s0_embedded`) | **Manual Batch Trigger** | Enqueue curated book list (`rag-manager ingest-book --images none --profile cool` or Web UI Queue) using Ollama `embeddinggemma-2:440m`. | `src/rag_manager/ingest/pipeline.py :: ingest_book_file` |
+| **Stage 0** | Multimodal / Text Embedding (`s0_embedded`) | **Manual Batch Trigger** | Enqueue curated book list (`rag-manager ingest-book --images none --profile cool` or Web UI Queue) using Ollama `embeddinggemma-2:440m` while tagging `domain`, `subfolder`, and `cluster` (`academic` \| `cognition` \| `general`). | `src/rag_manager/ingest/pipeline.py :: ingest_book_file` |
 | **Stage 1** | Structural Concept Pass (`s1_structural`) | **Automatic on Stage 0** | Runs immediately inside `RagService.ingest_book` whenever `status == "indexed"` (CLI, REST, and Web UI Queue all route here). Zero LLM cost. | `src/rag_manager/service.py :: RagService.ingest_book` |
 | **Stage 2** | Top-40 Contextual Reranking (`s2_reranker_ready`) | **Automatic (Query-Time)** | Marked ready for every `s0_embedded` book with `text_quality == "ok"`. Enabled via `RAG_MANAGER_RERANKER_ENABLED=true` (`RAG_MANAGER_RERANKER_TOP_N=40`). | `src/rag_manager/reranker.py :: create_reranker` |
 | **Stage 3** | RAPTOR Summaries (`s3_raptor`) | **Curated Harness / Batch** | L0 section summaries (capped at 80 sections, 24k chars/section) + L1 book summary via `docs/KG_HARNESS_PROMPTS.md`, `cache/kg_harness.py`, or `kg-wizard`. | `src/rag_manager/kg_pipeline.py :: KgPipelineManager` |

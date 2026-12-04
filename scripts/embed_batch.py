@@ -62,6 +62,7 @@ def main() -> int:
 
     total = len(candidates)
     done = skipped = failed = 0
+    cluster_counts: dict[str, int] = {}
     results: list[dict[str, Any]] = []
     log_path = Path("data/embed_batch_log.jsonl")
     log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -69,11 +70,16 @@ def main() -> int:
     for idx, item in enumerate(candidates, 1):
         fp = str(item.get("file_path") or "")
         title = str(item.get("title") or Path(fp).stem)
+        domain = str(item.get("domain") or "")
+        cluster = str(item.get("cluster") or "")
+        tag = f"{cluster}:{domain}" if (cluster and domain) else (cluster or domain)
         if fp.lower() in indexed_by_path:
             skipped += 1
             if not args.as_json:
+                prefix = f" [{tag}]" if tag else ""
                 print(
-                    f"[{_progress_bar(idx, total)}] {idx}/{total} | SKIP (already indexed): {title}"
+                    f"[{_progress_bar(idx, total)}] {idx}/{total}{prefix} | "
+                    f"SKIP (already indexed): {title}"
                 )
             continue
 
@@ -93,6 +99,8 @@ def main() -> int:
         entry: dict[str, Any] = {
             "timestamp": datetime.now(UTC).isoformat(),
             "title": title,
+            "domain": domain,
+            "cluster": cluster,
             "file_path": fp,
             "profile": args.profile,
             "images": args.images,
@@ -106,13 +114,16 @@ def main() -> int:
 
         if proc.returncode == 0 and parsed.get("ok"):
             done += 1
+            if cluster:
+                cluster_counts[cluster] = cluster_counts.get(cluster, 0) + 1
             res_obj = parsed.get("result", {})
             chunks_n = res_obj.get("total_chunks")
             if chunks_n is None:
                 chunks_n = res_obj.get("chunk_count")
             if not args.as_json:
+                prefix = f" [{tag}]" if tag else ""
                 print(
-                    f"[{_progress_bar(idx, total)}] {idx}/{total} | {title} "
+                    f"[{_progress_bar(idx, total)}] {idx}/{total}{prefix} | {title} "
                     f"(status={res_obj.get('status')}, chunks={chunks_n})"
                 )
         else:
@@ -144,9 +155,11 @@ def main() -> int:
         "embedded_now": done,
         "skipped_existing": skipped,
         "failed": failed,
+        "clusters_embedded": cluster_counts,
         "next_steps": [
             "uv run python scripts/kg_diagnose.py --stage embedding",
             "uv run rag-manager kg-status --json",
+            'uv run rag-manager search "<query>" --cluster academic --fts-only --json',
             "Stage 3 (RAPTOR): use docs/KG_HARNESS_PROMPTS.md (STAGE='raptor') "
             "or uv run python cache/kg_harness.py list",
             "Stage 4 (Ontology): use docs/KG_HARNESS_PROMPTS.md (STAGE='summary_ontology') "

@@ -59,7 +59,7 @@ flowchart TB
 | Runtime & Packaging | Python 3.12+ (`uv`) | Single AI-maintainable language for multimodal PDF/image handling, Groq Whisper SDK, MCP SDK, and `cli-hub` parity (no Go↔Python IPC split). |
 | HTTP & MCP Server | FastAPI + Uvicorn + `mcp` | Serves REST + Streamable HTTP `/mcp` cleanly on `127.0.0.1:27130` with Pydantic validation and Host/Origin checks. |
 | CLI Surface | Typer (`--json`) | Matches `cli-anything-obsidian` and `cli-anything-drawio` CLI conventions (`stdout` JSON, `stderr` logs, exit codes `0`/`1`/`2`/`3`). |
-| Storage & Search | SQLite WAL + FTS5 + RAM matrix cache + Stage 2 reranker + Summary-First KG | Single-writer zero-server database combining exact keyword (`FTS5`) and normalized `float32` cosine scoring via Reciprocal Rank Fusion (`RRF`), plus Summary-First KG (`RAPTOR` → `Learning-Ontology` + `LightRAG` → `HippoRAG` PPR) and an active top-40 Stage 2 reranker (`local_lexical` offline boost or HTTP cross-encoder). |
+| Storage & Search | SQLite WAL + FTS5 + RAM matrix cache + 3-cluster isolation + Stage 2 reranker + Summary-First KG | Single-writer zero-server database storing `domain`, `subfolder`, and `cluster` (`academic` \| `cognition` \| `general`) per artifact, combining exact keyword (`FTS5`) and normalized `float32` cosine scoring via Reciprocal Rank Fusion (`RRF`), plus Summary-First KG (`RAPTOR` → `Learning-Ontology` + `LightRAG` → `HippoRAG` PPR) and an active top-40 Stage 2 reranker (`local_lexical` offline boost or HTTP cross-encoder). |
 | Web UI Control Center | FastAPI + Vanilla HTML/CSS/JS | Zero-build loopback UI (`/`) reusing `%LOCALAPPDATA%\SharedLibraries\m3-tokens` design tokens and ephemeral `ui_token` auth, wrap-ready for a future Electron shell. |
 | Multimodal Embeddings | Ollama `embeddinggemma-2:440m` (`:11434`) | Embeds both text chunks and rendered PDF/diagram/whiteboard images in one shared vector space (`embeddinggemma-2:270m` optional text fallback). |
 | Audio Transcription | Groq Whisper v3 + `ffmpeg.exe` | Chunks long audio/video with `%USERPROFILE%\.local\bin\ffmpeg.exe` and transcribes fast via Groq LPU (`whisper-large-v3`). |
@@ -80,8 +80,8 @@ flowchart TB
   * `src/rag_manager/server.py :: verify_loopback_request`
   * `src/rag_manager/server.py :: create_app`
 
-### [SUBSYSTEM: Loopback-Web-UI-And-Queue] | Aliases: web ui, catalog join, book covers, sse stream, embed queue, pause resume cancel, power plan, diagram lightbox
-> **1-Line Summary:** Joins `E:\Books\catalogs\catalog_index.json`, `Database Manager` pre-indexed EPUB cover offsets, shared `E:\Books\catalogs\covers\` PDF thumbnails, and SQLite state; streams `~0.5 s` SSE queue progress; and controls Light/Dark themes and Windows power schemes from one FastAPI page.
+### [SUBSYSTEM: Loopback-Web-UI-And-Queue] | Aliases: web ui, catalog join, book covers, sse stream, embed queue, pause resume cancel, power plan, diagram lightbox, cluster filter
+> **1-Line Summary:** Joins `E:\Books\catalogs\catalog_index.json`, `Database Manager` pre-indexed EPUB cover offsets, shared `E:\Books\catalogs\covers\` PDF thumbnails, 3-cluster (`academic`/`cognition`/`general`) & domain metadata, and SQLite state; streams `~0.5 s` SSE queue progress; and controls Light/Dark themes and Windows power schemes from one FastAPI page.
 * **Plain-English Walkthrough:** Opening `http://127.0.0.1:27130/` serves the zero-build Vanilla UI with `rag-ui-token` and dynamically updated `<meta name="color-scheme">` overriding `m3-tokens.css`. `BookCatalogService` joins `catalog_index.json` and `Database Manager/data/book/local_library.json` (read-only) against `IndexStore.get_indexed_books_by_path`, while `/v1/assets/book-cover` streams EPUB covers directly from `.epub` zips and lazily caches PDF Page-1 JPEGs under `E:\Books\catalogs\covers\`. `GET /v1/jobs/stream` uses a condition variable to push queue/chunk progress via SSE at `~0.45 s` intervals while active (zero idle polling, pausing when the browser tab is hidden) inside a full scrollable queue list.
 
 ```mermaid
@@ -129,7 +129,7 @@ flowchart LR
 
 ### [FLOW: Multimodal-Ingest-And-Xref-Sync] | Aliases: ingest pipeline, embeddinggemma-2, groq whisper, xref_id, rrf
 > **1-Line Summary:** Ingests changed notes, diagrams, boards, PDFs, Anki cards, or lecture media incrementally by content hash, writes multimodal embeddings and `xref_id` edges into SQLite WAL, and exposes them instantly across the Pentagram.
-* **Plain-English Walkthrough:** When a file event arrives (watcher or `POST /v1/ingest/event`), the connector extracts canonical frontmatter (`xref_id`, `source_app`, `source_uri`), hashes the payload, and skips unchanged items. New or modified text chunks, rendered PDF/diagram PNG frames, or Groq Whisper transcript segments are embedded via Ollama `127.0.0.1:11434` (`embeddinggemma-2:440m`) and committed inside one SQLite WAL transaction alongside `xref_edges`.
+* **Plain-English Walkthrough:** When a file event arrives (watcher or `POST /v1/ingest/event`), the connector extracts canonical frontmatter (`xref_id`, `source_app`, `source_uri`), classifies `domain`, `subfolder`, and `cluster` (`academic` | `cognition` | `general` via `src/rag_manager/clusters.py`), hashes the payload, and skips unchanged items. New or modified text chunks, rendered PDF/diagram PNG frames, or Groq Whisper transcript segments are embedded via Ollama `127.0.0.1:11434` (`embeddinggemma-2:440m`) and committed inside one SQLite WAL transaction alongside `xref_edges`.
 
 ```mermaid
 flowchart LR

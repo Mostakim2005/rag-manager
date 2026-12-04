@@ -223,9 +223,11 @@ class KgPipelineManager:
             has_sum = store._has_table(conn, "summary_nodes")
             has_st = store._has_table(conn, "summary_extraction_state")
             has_ces = store._has_table(conn, "concept_extraction_state")
+            has_cluster_col = store._has_column(conn, "artifacts", "cluster")
+            scope_cols = ", a.domain, a.cluster" if has_cluster_col else ""
             rows = conn.execute(
-                """
-                SELECT a.artifact_id, a.title,
+                f"""
+                SELECT a.artifact_id, a.title{scope_cols},
                        SUM(CASE WHEN c.modality = 'text' THEN 1 ELSE 0 END) AS text_chunks
                 FROM artifacts a
                 LEFT JOIN chunks c ON c.artifact_id = a.artifact_id
@@ -309,6 +311,8 @@ class KgPipelineManager:
                     {
                         "artifact_id": aid,
                         "title": str(r["title"]),
+                        "domain": str(r["domain"]) if has_cluster_col else "",
+                        "cluster": str(r["cluster"]) if has_cluster_col else "general",
                         "text_chunks": txt,
                         "text_quality": text_quality,
                         "raptor_nodes": raptor_n,
