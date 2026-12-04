@@ -106,6 +106,12 @@
         <div class="toolbar">
           <div class="filters">
             <input id="filter-q" type="search" placeholder="Search title, author, or subfolder…" aria-label="Search books" />
+            <select id="filter-cluster" aria-label="Filter by topic cluster">
+              <option value="">All Clusters</option>
+              <option value="academic">Academic (STEM, Coding, English, Bio)</option>
+              <option value="cognition">Cognition &amp; Growth</option>
+              <option value="general">General &amp; Society</option>
+            </select>
             <select id="filter-domain" aria-label="Filter by domain">
               <option value="">All Domains</option>
             </select>
@@ -184,6 +190,14 @@
       <section class="panel">
         <form id="search-form" class="search-bar">
           <input id="search-input" type="search" placeholder="Ask a concept, formula, or topic across your embedded books…" required />
+          <select id="search-cluster" aria-label="Topic cluster filter">
+            <option value="">All Clusters</option>
+            <option value="academic">Academic Only</option>
+            <option value="cognition">Cognition Only</option>
+            <option value="academic,cognition">Academic + Cognition</option>
+            <option value="general">General Only</option>
+          </select>
+          <input id="search-domain" type="text" placeholder="Optional domain (e.g. Physics)…" aria-label="Domain filter" />
           <select id="search-modality" aria-label="Modality filter">
             <option value="">All Modalities</option>
             <option value="text">Text Chunks</option>

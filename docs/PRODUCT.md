@@ -7,11 +7,11 @@
 
 ## 2. Features & Planned Roadmap (`ECOSYSTEM_INTEGRATION_CONTRACT.md` v2.0.0)
 
-### [FEATURE: Multimodal-SQLite-Hybrid-Search] | Aliases: fts5, vector search, rrf, embeddinggemma-2, 440m, text and image, vector cache
-> **1-Line Summary:** Indexes book text chunks and rendered PDF page images using SQLite WAL FTS5 + Ollama `embeddinggemma-2:440m` multimodal embeddings cached as an in-memory `float32` matrix and ranked via Reciprocal Rank Fusion (RRF).
-* **User Intention:** Search across textbook text and rendered diagram/circuit pages in `<50 ms` without duplicating source files out of `E:\Books` or migrating away from single-file SQLite WAL.
-* **Links:** `[FLOW: Multimodal-Ingest-And-Xref-Sync]`, `[DECISION: In-Memory-Vector-Cache-Over-Vector-DB-Migration]`, `[TRAP: SQLite-WAL-Single-Writer-Only]`, `[TRAP: Ollama-Memory-And-Model-Thrashing]`
-* **Verified By:** `tests/test_books_rag.py :: test_ingest_epub_incremental_and_hybrid_search`, `tests/test_books_rag.py :: test_ingest_pdf_renders_page_image`, `tests/test_webui_catalog_jobs.py :: test_vector_cache_populates_and_invalidates_on_write`
+### [FEATURE: Multimodal-SQLite-Hybrid-Search] | Aliases: fts5, vector search, rrf, embeddinggemma-2, 440m, text and image, vector cache, cluster filter, academic, cognition, general
+> **1-Line Summary:** Indexes book text chunks and rendered PDF page images using SQLite WAL FTS5 + Ollama `embeddinggemma-2:440m` multimodal embeddings cached as an in-memory `float32` matrix, ranked via RRF with optional 3-cluster (`academic`, `cognition`, `general`) and `domain` isolation.
+* **User Intention:** Search across textbook text and rendered diagram/circuit pages in `<50 ms` without duplicating source files out of `E:\Books` or migrating away from single-file SQLite WAL, while isolating strict study queries from unrelated domains unless cross-cluster recall is requested.
+* **Links:** `[FLOW: Multimodal-Ingest-And-Xref-Sync]`, `[DECISION: Three-Cluster-Logical-Isolation-Over-Physical-Split]`, `[DECISION: In-Memory-Vector-Cache-Over-Vector-DB-Migration]`, `[TRAP: SQLite-WAL-Single-Writer-Only]`, `[TRAP: Ollama-Memory-And-Model-Thrashing]`
+* **Verified By:** `tests/test_books_rag.py :: test_ingest_epub_incremental_and_hybrid_search`, `tests/test_books_rag.py :: test_ingest_pdf_renders_page_image`, `tests/test_webui_catalog_jobs.py :: test_vector_cache_populates_and_invalidates_on_write`, `tests/test_clusters.py :: test_cluster_isolation_across_hybrid_graph_associative_and_summary`
 
 ### [FEATURE: Agent-Ready-JSON-CLI] | Aliases: rag-manager cli, json output, cli-hub, typer, exit codes
 > **1-Line Summary:** Exposes `serve`, `health`, `profiles`, `ingest-book` (`--profile cool|balanced`), `search`, `stats`, `resolve-xref`, and `export-note` via `rag-manager <cmd> --json` on `stdout` with diagnostics on `stderr` and deterministic exit codes (`0`/`1`/`2`/`3`).

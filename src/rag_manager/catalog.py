@@ -16,6 +16,7 @@ from typing import Any
 import pypdfium2 as pdfium
 from PIL import Image
 
+from rag_manager.clusters import classify_book_cluster, describe_clusters, parse_cluster_filter
 from rag_manager.db import IndexStore
 from rag_manager.xref import slugify
 
@@ -281,6 +282,7 @@ class BookCatalogService:
         *,
         q: str = "",
         domain: str = "",
+        cluster: str = "",
         fmt: str = "",
         status: str = "all",
         limit: int = 80,
@@ -293,10 +295,17 @@ class BookCatalogService:
 
         needle = q.strip().lower()
         domain_filter = domain.strip()
+        try:
+            allowed_clusters = parse_cluster_filter(cluster or None)
+        except ValueError:
+            allowed_clusters = None
         fmt_filter = fmt.strip().upper()
         status_filter = status.strip().lower()
 
         counts_by_status = {"embedded": 0, "not_embedded": 0, "modified": 0}
+        cluster_counts: dict[str, dict[str, int]] = {
+            c["id"]: {"total": 0, "embedded": 0} for c in describe_clusters()
+        }
         domain_counts: dict[str, dict[str, Any]] = {}
         joined: list[dict[str, Any]] = []
 
@@ -306,6 +315,13 @@ class BookCatalogService:
             entry_domain = str(entry.get("domain", "Other"))
             title = str(entry.get("title") or Path(file_path).stem)
             author = str(entry.get("author") or "Unknown")
+            sub_raw = str(entry.get("subfolder", "")).strip()
+            subfolder = "" if sub_raw == "." else sub_raw
+            entry_cluster = classify_book_cluster(
+                domain=entry_domain,
+                subfolder=subfolder,
+                title=title,
+            )
 
             rec = indexed_by_path.get(file_path.lower())
             embed_status = "not_embedded"
@@ -329,15 +345,27 @@ class BookCatalogService:
                     embed_status = "embedded"
 
             counts_by_status[embed_status] += 1
+            c_stat = cluster_counts[entry_cluster]
+            c_stat["total"] += 1
+            if embed_status in ("embedded", "modified"):
+                c_stat["embedded"] += 1
+
             dom_stat = domain_counts.setdefault(
                 entry_domain,
-                {"domain": entry_domain, "total": 0, "embedded": 0},
+                {
+                    "domain": entry_domain,
+                    "cluster": classify_book_cluster(domain=entry_domain),
+                    "total": 0,
+                    "embedded": 0,
+                },
             )
             dom_stat["total"] += 1
             if embed_status in ("embedded", "modified"):
                 dom_stat["embedded"] += 1
 
             if domain_filter and entry_domain != domain_filter:
+                continue
+            if allowed_clusters is not None and entry_cluster not in allowed_clusters:
                 continue
             if fmt_filter and fmt_filter != "ALL" and entry_fmt != fmt_filter:
                 continue
@@ -351,8 +379,6 @@ class BookCatalogService:
             ):
                 continue
 
-            sub_raw = str(entry.get("subfolder", "")).strip()
-            subfolder = "" if sub_raw == "." else sub_raw
             key = file_path.strip().lower()
             cover_id = self._dm_ids_by_path.get(key) or compute_alexandria_cover_id(entry)
 
@@ -361,6 +387,7 @@ class BookCatalogService:
                     "title": title,
                     "author": author,
                     "domain": entry_domain,
+                    "cluster": entry_cluster,
                     "subfolder": subfolder,
                     "format": entry_fmt,
                     "size_bytes": int(entry.get("size_bytes") or 0),
@@ -378,6 +405,7 @@ class BookCatalogService:
         total_matched = len(joined)
         page_items = joined[offset : offset + max(1, min(limit, 250))]
         domains_sorted = sorted(domain_counts.values(), key=lambda d: str(d["domain"]).lower())
+        clusters_out = [{**c, **cluster_counts[c["id"]]} for c in describe_clusters()]
 
         return {
             "ok": True,
@@ -387,6 +415,7 @@ class BookCatalogService:
                 "total_books": len(raw_entries),
                 **counts_by_status,
             },
+            "clusters": clusters_out,
             "domains": domains_sorted,
             "total_matched": total_matched,
             "offset": offset,

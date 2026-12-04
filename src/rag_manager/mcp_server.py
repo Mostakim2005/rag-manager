@@ -40,7 +40,8 @@ def create_mcp_server(service: RagService) -> MCPServer:
         name="rag_search",
         description=(
             "Search books/notes: mode hybrid | graph | associative (HippoRAG PPR) | "
-            "summary (RAPTOR), with FTS5 + vector RRF grounding and xref provenance."
+            "summary (RAPTOR), optionally scoped by cluster (academic | cognition | general | all) "
+            "or domain, with FTS5 + vector RRF grounding and xref provenance."
         ),
     )
     def rag_search(
@@ -48,6 +49,8 @@ def create_mcp_server(service: RagService) -> MCPServer:
         top_k: int = 5,
         title: str | None = None,
         modality: str | None = None,
+        cluster: str | None = None,
+        domain: str | None = None,
         fts_only: bool = False,
         mode: str = "hybrid",
     ) -> dict[str, Any]:
@@ -56,6 +59,8 @@ def create_mcp_server(service: RagService) -> MCPServer:
             top_k=top_k,
             title=title,
             modality=modality,
+            cluster=cluster,
+            domain=domain,
             fts_only=fts_only,
             mode=mode,
         )

@@ -117,6 +117,21 @@ flowchart LR
 * **Links:** `[WISHLIST: Centralized-LightRAG-Concept-Graph]`, `[WISHLIST: Switchable-RAM-And-SSD-Vector-Backend]`, `[DECISION: In-Memory-Vector-Cache-Over-Vector-DB-Migration]`, `[DECISION: Standalone-RAG-Manager-Over-DeepTutor-Subpackage]`
 * **Implementation Status:** `[DECIDED BY: AGENT]` Tier 1 + Tier 3 landed in `src/rag_manager/graph.py` (`concepts`, `concept_edges`, `concept_mentions`, `summary_nodes`, Learning-Ontology relations, NetworkX PPR, resumable RAPTOR, plus Stage 4 `extract_summary_ontology` with strict `LEARNING_RELATIONS` filtering and per-stage `RAG_MANAGER_RAPTOR_MODEL` / `RAG_MANAGER_ONTOLOGY_MODEL` routing); Stage 2 pluggable `Reranker` (`LexicalContextualReranker` + `HttpCrossEncoderReranker`) landed in `src/rag_manager/reranker.py` & `src/rag_manager/service.py :: search`; reusable Direct-Harness prompts saved in `docs/KG_HARNESS_PROMPTS.md`; DeepTutor stays pointer-only via `deeptutor/extensions/pentagram/rag_manager.py :: SUPPORTED_MODES`. Tier 2 (RAM/SSD switchable vectors) remains deferred. No local Ollama LLM is ever used for extraction/summarization.
 
+### [DECISION: Three-Cluster-Logical-Isolation-Over-Physical-Split] | Aliases: clusters, domain filtering, academic, cognition, general, cross-domain recall, artifact cluster
+> **1-Line Summary:** Isolate `academic`, `cognition`, and `general` topic groupings logically via indexed `artifacts.cluster` + `domain` columns and pre-search masks inside the single SQLite WAL DB instead of splitting into separate tables or databases.
+* **Decision Maker:** `[DECIDED BY: HUMAN]`
+* **Original User Intention:** Prevent unrelated topics (such as `Politics`, `Money`/`Forex`, or `Fiction`) from polluting `Physics`/`Math`/`Electrical Engineering`/`Coding`/`English` queries while still preserving cross-domain links (such as `Thinking`/`Learning` frameworks bridging into STEM concepts).
+* **Chosen Strategy:**
+  1. **Three Topic Clusters (`src/rag_manager/clusters.py`):**
+     * `academic`: `Physics`, `Mathematics`, `Electrical Engineering`, `Chemistry`, `Computer Science`, `English` (conceptual), `Health` (biology/health), `Admission`, `10 Minute School`, `General Knowledge/Earth and Environmental Science`, and STEM/computing VSI titles.
+     * `cognition`: `Thinking`, `Learning`, `iCanStudy`, `Human Behaviour & Interaction`, `Improving Myself`, and logic/philosophy/psychology VSI titles.
+     * `general`: `Politics`, `Money`, `Business`, `Islam`, `General Knowledge`, `Metapedia`, `Bangla`, `Fiction`, `Miscellaneous`, `MoonReader`, and remaining humanities VSI titles (Pentagram notes infer `academic`/`cognition`/`general` from frontmatter & path hints).
+  2. **Unified Store + Scoped Query Masks:** Store `domain`, `subfolder`, and `cluster` on `artifacts` with SQL indexes (`idx_artifacts_cluster`, `idx_artifacts_domain`). All search modes (`hybrid`, `graph`, `associative`, `summary`, `semantic`, `keyword`) accept `cluster` (`all` default, single cluster, or comma-separated list like `academic,cognition`) and `domain`, filtering FTS5 SQL, cached RAM vector masks, RAPTOR summaries, and HippoRAG Personalized PageRank subgraphs together.
+* **Code Anchors:**
+  * `src/rag_manager/clusters.py :: classify_book_cluster`, `:: infer_artifact_classification`, `:: parse_cluster_filter`
+  * `src/rag_manager/db.py :: IndexStore.hybrid_search_rrf`, `:: IndexStore.backfill_artifact_clusters`
+  * `src/rag_manager/service.py :: RagService.search`
+
 ### [DECISION: Text-Only-First-And-Skip-Scanned-PDFs] | Aliases: --images none, backfill_images, scanned pdf, fast ingest
 > **1-Line Summary:** `[DECIDED BY: HUMAN]` Ingest proper text-layer PDFs and EPUBs with `--images none` first for fast local embedding, skip scanned-only PDFs for now, and backfill `page_image` chunks later via `backfill_images=True` without re-embedding text.
 * **Chosen Strategy:**

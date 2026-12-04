@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from rag_manager import __version__
+from rag_manager.clusters import parse_cluster_filter, parse_domain_filter
 from rag_manager.config import THERMAL_PROFILES, RagConfig
 from rag_manager.connectors.anki import (
     AnkiConnectClient,
@@ -93,6 +94,13 @@ class RagService:
         """Return indexed artifacts, chunks, and modality counts."""
         return {"ok": True, "database": self.store.stats()}
 
+    def backfill_clusters(self, *, dry_run: bool = False) -> dict[str, Any]:
+        """Backfill domain, subfolder, and cluster columns across indexed artifacts."""
+        with self._write_lock:
+            return self.store.backfill_artifact_clusters(
+                books_root=self.config.books_root, dry_run=dry_run
+            )
+
     def profiles(self) -> dict[str, Any]:
         """List available thermal pacing profiles and active default."""
         return {
@@ -108,6 +116,8 @@ class RagService:
         top_k: int = 5,
         title: str | None = None,
         modality: str | None = None,
+        cluster: str | None = None,
+        domain: str | None = None,
         fts_only: bool = False,
         mode: str = "hybrid",
         rerank: bool | None = None,
@@ -117,7 +127,9 @@ class RagService:
         ``hybrid`` keeps the original ranking and adds graph/PPR enrichment; ``graph``
         restricts candidates to concept-grounded chunks; ``associative`` uses HippoRAG
         Personalized PageRank; ``summary`` ranks RAPTOR summary nodes. ``semantic`` and
-        ``keyword`` remain as legacy vector-only/FTS-only aliases.
+        ``keyword`` remain as legacy vector-only/FTS-only aliases. Optional ``cluster``
+        (``academic``, ``cognition``, ``general``, comma-separated, or ``all``) and
+        ``domain`` filter results cleanly across vectors, FTS5, and concept graph paths.
         """
         cleaned = query.strip()
         if not cleaned:
@@ -125,6 +137,8 @@ class RagService:
         requested = mode.strip().lower()
         if requested not in SEARCH_MODES:
             raise ValueError(f"Unknown search mode '{mode}' (expected: {', '.join(SEARCH_MODES)})")
+        allowed_clusters = parse_cluster_filter(cluster)
+        allowed_domains = parse_domain_filter(domain)
         effective = "keyword" if (fts_only and requested == "hybrid") else requested
 
         q_vec: list[float] | None = None
@@ -158,19 +172,38 @@ class RagService:
         chunk_filter: list[str] | None = None
         if effective in ("graph", "associative", "summary"):
             graph = self.store.graph_context(
-                cleaned, max_hops=2 if effective == "associative" else 1
+                cleaned,
+                max_hops=2 if effective == "associative" else 1,
+                clusters=allowed_clusters,
+                domains=allowed_domains,
             )
         if effective == "graph":
             chunk_filter = list(graph.chunk_ids) if graph else []
         elif effective == "associative":
-            names, edges = self.store.concept_graph_data()
-            seeds = self.store.concept_seed_ids(cleaned, limit=8)
+            names, edges = self.store.concept_graph_data(
+                clusters=allowed_clusters,
+                domains=allowed_domains,
+            )
+            seeds = self.store.concept_seed_ids(
+                cleaned,
+                limit=8,
+                clusters=allowed_clusters,
+                domains=allowed_domains,
+            )
             associative = personalized_pagerank(names, edges, seeds, top_k=max(top_k, 8))
             chunk_filter = self.store.chunk_ids_for_concepts(
-                [item["concept_id"] for item in associative]
+                [item["concept_id"] for item in associative],
+                clusters=allowed_clusters,
+                domains=allowed_domains,
             )
         elif effective == "summary":
-            summaries = self.store.summary_context(cleaned, q_vec, top_k=top_k)
+            summaries = self.store.summary_context(
+                cleaned,
+                q_vec,
+                top_k=top_k,
+                clusters=allowed_clusters,
+                domains=allowed_domains,
+            )
             chunk_filter = self.store.chunk_ids_for_artifacts(
                 {item["artifact_id"] for item in summaries}
             )
@@ -184,6 +217,8 @@ class RagService:
             title_filter=title,
             modality=modality,
             chunk_id_filter=chunk_filter,
+            clusters=allowed_clusters,
+            domains=allowed_domains,
             include_fts=include_fts,
             include_vector=include_vector,
         )
@@ -201,6 +236,8 @@ class RagService:
             "ok": True,
             "mode": result_mode,
             "query": cleaned,
+            "cluster": ",".join(allowed_clusters) if allowed_clusters else "all",
+            "domain": domain,
             "count": len(hits),
             "reranked": reranked,
             "hits": [h.to_dict() for h in hits],
@@ -213,13 +250,29 @@ class RagService:
             payload["summaries"] = summaries
         if effective == "hybrid":
             enrichment = self.store.graph_context(
-                cleaned, max_concepts=12, max_hops=1, max_chunks=50
+                cleaned,
+                max_concepts=12,
+                max_hops=1,
+                max_chunks=50,
+                clusters=allowed_clusters,
+                domains=allowed_domains,
             )
             if enrichment:
                 payload["graph_context"] = enrichment.to_dict()
-            names, edges = self.store.concept_graph_data()
+            names, edges = self.store.concept_graph_data(
+                clusters=allowed_clusters,
+                domains=allowed_domains,
+            )
             payload["associative_concepts"] = personalized_pagerank(
-                names, edges, self.store.concept_seed_ids(cleaned, limit=6), top_k=5
+                names,
+                edges,
+                self.store.concept_seed_ids(
+                    cleaned,
+                    limit=6,
+                    clusters=allowed_clusters,
+                    domains=allowed_domains,
+                ),
+                top_k=5,
             )
         return payload
 

@@ -228,6 +228,17 @@ def search(
     top_k: Annotated[int, typer.Option("--top-k", help="Number of results to return.")] = 5,
     title: Annotated[str | None, typer.Option("--title", help="Filter by book title.")] = None,
     modality: Annotated[str | None, typer.Option("--modality", help="text or page_image.")] = None,
+    cluster: Annotated[
+        str | None,
+        typer.Option(
+            "--cluster",
+            help="Filter by topic cluster: academic, cognition, general, comma-list, or all.",
+        ),
+    ] = None,
+    domain: Annotated[
+        str | None,
+        typer.Option("--domain", help="Filter by catalog domain (e.g. Physics, Politics)."),
+    ] = None,
     fts_only: Annotated[
         bool,
         typer.Option("--fts-only", help="Skip Ollama query embedding and run FTS5 only."),
@@ -254,6 +265,8 @@ def search(
             top_k=top_k,
             title=title,
             modality=modality,
+            cluster=cluster,
+            domain=domain,
             fts_only=fts_only,
             mode=mode,
         )
@@ -261,6 +274,23 @@ def search(
     except ValueError as exc:
         _emit({"ok": False, "error": str(exc)}, as_json=json_output)
         raise typer.Exit(code=EXIT_INVALID_INPUT) from exc
+    finally:
+        svc.close()
+
+
+@app.command("cluster-backfill")
+def cluster_backfill(
+    dry_run: Annotated[
+        bool, typer.Option("--dry-run", help="Preview updates without writing.")
+    ] = False,
+    json_output: Annotated[bool, typer.Option("--json", help="Emit single-line JSON.")] = False,
+    db_path: Annotated[Path | None, typer.Option("--db", help="Override SQLite DB path.")] = None,
+) -> None:
+    """Backfill domain, subfolder, and cluster columns across already-indexed artifacts."""
+    svc = _build_service(db_path)
+    try:
+        payload = svc.backfill_clusters(dry_run=dry_run)
+        _emit(payload, as_json=json_output)
     finally:
         svc.close()
 

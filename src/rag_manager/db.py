@@ -15,6 +15,7 @@ from typing import Any
 
 import numpy as np
 
+from rag_manager.clusters import infer_artifact_classification
 from rag_manager.xref import ArtifactPayload
 
 _SCHEMA_SQL = """
@@ -28,10 +29,15 @@ CREATE TABLE IF NOT EXISTS artifacts (
     file_path TEXT NOT NULL,
     content_hash TEXT NOT NULL,
     metadata_json TEXT NOT NULL,
+    domain TEXT NOT NULL DEFAULT '',
+    subfolder TEXT NOT NULL DEFAULT '',
+    cluster TEXT NOT NULL DEFAULT 'general',
     updated_at TEXT NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_artifacts_xref ON artifacts(xref_id);
+CREATE INDEX IF NOT EXISTS idx_artifacts_cluster ON artifacts(cluster);
+CREATE INDEX IF NOT EXISTS idx_artifacts_domain ON artifacts(domain);
 
 CREATE TABLE IF NOT EXISTS chunks (
     chunk_id TEXT PRIMARY KEY,
@@ -178,6 +184,8 @@ class SearchHit:
     fts_rank: int | None
     vector_rank: int | None
     cosine_similarity: float | None
+    domain: str = ""
+    cluster: str = "general"
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize hit into JSON-safe dictionary."""
@@ -190,6 +198,8 @@ class SearchHit:
             "source_app": self.source_app,
             "source_uri": self.source_uri,
             "file_path": self.file_path,
+            "domain": self.domain,
+            "cluster": self.cluster,
             "modality": self.modality,
             "page_number": self.page_number,
             "chapter": self.chapter,
@@ -311,7 +321,15 @@ class IndexStore:
         self._cache_epoch = 0
         self._cache_stamp: tuple[int, int, int, int] | None = None
         self._vector_cache: dict[
-            int, tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...], np.ndarray]
+            int,
+            tuple[
+                tuple[str, ...],
+                tuple[str, ...],
+                tuple[str, ...],
+                tuple[str, ...],
+                tuple[str, ...],
+                np.ndarray,
+            ],
         ] = {}
 
     def _file_stamp(self) -> tuple[int, int, int, int]:
@@ -345,10 +363,24 @@ class IndexStore:
         conn.row_factory = sqlite3.Row
         return conn
 
+    def _ensure_schema(self, conn: sqlite3.Connection) -> None:
+        """Create/migrate tables idempotently so older DBs gain new columns first."""
+        if self._has_table(conn, "artifacts"):
+            cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(artifacts)").fetchall()}
+            if "domain" not in cols:
+                conn.execute("ALTER TABLE artifacts ADD COLUMN domain TEXT NOT NULL DEFAULT ''")
+            if "subfolder" not in cols:
+                conn.execute("ALTER TABLE artifacts ADD COLUMN subfolder TEXT NOT NULL DEFAULT ''")
+            if "cluster" not in cols:
+                conn.execute(
+                    "ALTER TABLE artifacts ADD COLUMN cluster TEXT NOT NULL DEFAULT 'general'"
+                )
+        conn.executescript(_SCHEMA_SQL)
+
     def init_schema(self) -> None:
         """Create tables and FTS5 index if not already present."""
         with self.connect(read_only=False) as conn:
-            conn.executescript(_SCHEMA_SQL)
+            self._ensure_schema(conn)
 
     @staticmethod
     def _has_table(conn: sqlite3.Connection, name: str) -> bool:
@@ -356,6 +388,35 @@ class IndexStore:
             "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name = ?", (name,)
         ).fetchone()
         return int(row[0]) > 0
+
+    @staticmethod
+    def _has_column(conn: sqlite3.Connection, table: str, column: str) -> bool:
+        return any(
+            str(r["name"]) == column for r in conn.execute(f"PRAGMA table_info({table})").fetchall()
+        )
+
+    @staticmethod
+    def _artifact_scope_sql(
+        alias: str,
+        *,
+        clusters: Collection[str] | None = None,
+        domains: Collection[str] | None = None,
+    ) -> tuple[list[str], list[Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if clusters:
+            clist = list(clusters)
+            placeholders = ",".join("?" for _ in clist)
+            clauses.append(f"{alias}.cluster IN ({placeholders})")
+            params.extend(clist)
+        if domains:
+            dlist = [d.strip().lower() for d in domains if d.strip()]
+            if dlist:
+                clauses.append(
+                    "(" + " OR ".join(f"LOWER({alias}.domain) LIKE ?" for _ in dlist) + ")"
+                )
+                params.extend(f"%{d}%" for d in dlist)
+        return clauses, params
 
     @staticmethod
     def _graph_tables_ready(conn: sqlite3.Connection) -> bool:
@@ -422,8 +483,20 @@ class IndexStore:
             raise ValueError("chunks and embeddings lengths must match")
 
         now = datetime.now(UTC).isoformat()
+        domain, subfolder, cluster = infer_artifact_classification(
+            file_path=artifact.file_path,
+            source_app=artifact.source_app,
+            title=artifact.title,
+            metadata=artifact.metadata,
+        )
+        stored_meta = dict(artifact.metadata)
+        stored_meta.setdefault("domain", domain)
+        if subfolder:
+            stored_meta.setdefault("subfolder", subfolder)
+        stored_meta.setdefault("cluster", cluster)
+
         with self.connect(read_only=False) as conn:
-            conn.executescript(_SCHEMA_SQL)
+            self._ensure_schema(conn)
             existing = conn.execute(
                 "SELECT artifact_id FROM artifacts WHERE source_uri = ?",
                 (artifact.source_uri,),
@@ -440,9 +513,9 @@ class IndexStore:
                 """
                 INSERT INTO artifacts (
                     artifact_id, xref_id, source_app, source_uri, title, author,
-                    file_path, content_hash, metadata_json, updated_at
+                    file_path, content_hash, metadata_json, domain, subfolder, cluster, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(source_uri) DO UPDATE SET
                     xref_id = excluded.xref_id,
                     source_app = excluded.source_app,
@@ -451,6 +524,9 @@ class IndexStore:
                     file_path = excluded.file_path,
                     content_hash = excluded.content_hash,
                     metadata_json = excluded.metadata_json,
+                    domain = excluded.domain,
+                    subfolder = excluded.subfolder,
+                    cluster = excluded.cluster,
                     updated_at = excluded.updated_at
                 """,
                 (
@@ -462,7 +538,10 @@ class IndexStore:
                     artifact.author,
                     str(artifact.file_path),
                     artifact.content_hash,
-                    json.dumps(artifact.metadata, ensure_ascii=False, default=str),
+                    json.dumps(stored_meta, ensure_ascii=False, default=str),
+                    domain,
+                    subfolder,
+                    cluster,
                     now,
                 ),
             )
@@ -521,13 +600,16 @@ class IndexStore:
         modality: str | None = None,
         rrf_k: int = 60,
         chunk_id_filter: Collection[str] | None = None,
+        clusters: Collection[str] | None = None,
+        domains: Collection[str] | None = None,
         include_fts: bool = True,
         include_vector: bool = True,
     ) -> list[SearchHit]:
         """Rank chunks using SQLite FTS5 BM25 + vector cosine similarity via RRF.
 
         ``chunk_id_filter`` restricts candidates to concept-grounded chunks (graph mode);
-        ``include_fts``/``include_vector`` select keyword/semantic-only modes.
+        ``clusters`` / ``domains`` isolate search to topic groupings while keeping cross-links
+        available when omitted; ``include_fts``/``include_vector`` select search backends.
         """
         if not self.db_path.exists():
             return []
@@ -535,8 +617,11 @@ class IndexStore:
             return []
 
         allowed_ids = set(chunk_id_filter) if chunk_id_filter is not None else None
+        allowed_clusters = {c.lower() for c in clusters} if clusters else None
+        domain_needles = tuple(d.strip().lower() for d in domains if d.strip()) if domains else ()
 
         with self.connect(read_only=True) as conn:
+            has_cluster_col = self._has_column(conn, "artifacts", "cluster")
             fts_ranks: dict[str, int] = {}
             fts_query = _sanitize_fts_query(query_text)
             if fts_query and include_fts:
@@ -554,6 +639,13 @@ class IndexStore:
                 if modality:
                     sql_fts += " AND c.modality = ?"
                     params_fts.append(modality)
+                if has_cluster_col and (allowed_clusters or domain_needles):
+                    scope_clauses, scope_params = self._artifact_scope_sql(
+                        "a", clusters=allowed_clusters, domains=domain_needles
+                    )
+                    for clause in scope_clauses:
+                        sql_fts += f" AND {clause}"
+                    params_fts.extend(scope_params)
                 if allowed_ids is not None:
                     sql_fts += f" AND c.chunk_id IN ({','.join('?' for _ in allowed_ids)})"
                     params_fts.extend(sorted(allowed_ids))
@@ -569,13 +661,22 @@ class IndexStore:
                 q_dim = int(q_vec.shape[0])
                 cached = self._get_or_load_vector_matrix(conn, q_dim)
                 if cached is not None:
-                    chunk_ids, modalities, titles_lower, matrix = cached
+                    chunk_ids, modalities, titles_lower, row_clusters, domains_lower, matrix = (
+                        cached
+                    )
                     mask = np.ones(len(chunk_ids), dtype=bool)
                     if title_filter:
                         needle = title_filter.lower()
                         mask &= np.array([needle in t for t in titles_lower], dtype=bool)
                     if modality:
                         mask &= np.array([m == modality for m in modalities], dtype=bool)
+                    if allowed_clusters is not None:
+                        mask &= np.array([c in allowed_clusters for c in row_clusters], dtype=bool)
+                    if domain_needles:
+                        mask &= np.array(
+                            [any(d in dl for d in domain_needles) for dl in domains_lower],
+                            dtype=bool,
+                        )
                     if allowed_ids is not None:
                         mask &= np.array([cid in allowed_ids for cid in chunk_ids], dtype=bool)
 
@@ -605,12 +706,14 @@ class IndexStore:
             top_pairs = scored[:top_k]
 
             placeholders = ",".join("?" for _ in top_pairs)
+            scope_cols = ", a.domain, a.cluster" if has_cluster_col else ""
             detail_rows = conn.execute(
                 f"""
                 SELECT
                     c.chunk_id, c.artifact_id, c.modality, c.page_number, c.chapter,
                     c.text_content, c.image_path,
-                    a.xref_id, a.title, a.author, a.source_app, a.source_uri, a.file_path
+                    a.xref_id, a.title, a.author, a.source_app,
+                    a.source_uri, a.file_path{scope_cols}
                 FROM chunks c
                 JOIN artifacts a ON a.artifact_id = c.artifact_id
                 WHERE c.chunk_id IN ({placeholders})
@@ -634,6 +737,8 @@ class IndexStore:
                         source_app=str(row["source_app"]),
                         source_uri=str(row["source_uri"]),
                         file_path=str(row["file_path"]),
+                        domain=str(row["domain"]) if has_cluster_col else "",
+                        cluster=str(row["cluster"]) if has_cluster_col else "general",
                         modality=str(row["modality"]),
                         page_number=(
                             int(row["page_number"]) if row["page_number"] is not None else None
@@ -660,20 +765,30 @@ class IndexStore:
                 "artifacts": 0,
                 "chunks": 0,
                 "modalities": {},
+                "clusters": {},
                 "books": [],
                 "graph": self.graph_stats(),
             }
         with self.connect(read_only=True) as conn:
+            has_cluster_col = self._has_column(conn, "artifacts", "cluster")
             art_count = int(conn.execute("SELECT COUNT(*) FROM artifacts").fetchone()[0])
             chunk_count = int(conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0])
             mod_rows = conn.execute(
                 "SELECT modality, COUNT(*) AS cnt FROM chunks GROUP BY modality"
             ).fetchall()
+            cluster_rows = (
+                conn.execute(
+                    "SELECT cluster, COUNT(*) AS cnt FROM artifacts GROUP BY cluster"
+                ).fetchall()
+                if has_cluster_col
+                else []
+            )
+            extra_cols = ", a.domain, a.subfolder, a.cluster" if has_cluster_col else ""
             book_rows = conn.execute(
-                """
+                f"""
                 SELECT
                     a.title, a.author, a.xref_id, a.source_app, a.source_uri,
-                    a.file_path, COUNT(c.chunk_id) AS chunk_count
+                    a.file_path{extra_cols}, COUNT(c.chunk_id) AS chunk_count
                 FROM artifacts a
                 LEFT JOIN chunks c ON c.artifact_id = a.artifact_id
                 GROUP BY a.artifact_id
@@ -686,6 +801,7 @@ class IndexStore:
                 "artifacts": art_count,
                 "chunks": chunk_count,
                 "modalities": {str(r["modality"]): int(r["cnt"]) for r in mod_rows},
+                "clusters": {str(r["cluster"]): int(r["cnt"]) for r in cluster_rows},
                 "books": [
                     {
                         "title": str(r["title"]),
@@ -694,6 +810,9 @@ class IndexStore:
                         "source_app": str(r["source_app"]),
                         "source_uri": str(r["source_uri"]),
                         "file_path": str(r["file_path"]),
+                        "domain": str(r["domain"]) if has_cluster_col else "",
+                        "subfolder": str(r["subfolder"]) if has_cluster_col else "",
+                        "cluster": str(r["cluster"]) if has_cluster_col else "general",
                         "chunk_count": int(r["chunk_count"]),
                     }
                     for r in book_rows
@@ -711,7 +830,7 @@ class IndexStore:
         if not self.db_path.exists():
             return False
         with self.connect(read_only=False) as conn:
-            conn.executescript(_SCHEMA_SQL)
+            self._ensure_schema(conn)
             if file_path is not None:
                 row = conn.execute(
                     """
@@ -740,7 +859,17 @@ class IndexStore:
         self,
         conn: sqlite3.Connection,
         embedding_dim: int,
-    ) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...], np.ndarray] | None:
+    ) -> (
+        tuple[
+            tuple[str, ...],
+            tuple[str, ...],
+            tuple[str, ...],
+            tuple[str, ...],
+            tuple[str, ...],
+            np.ndarray,
+        ]
+        | None
+    ):
         """Return cached normalized float32 matrix in RAM, reloading if DB changed."""
         with self._cache_lock:
             stamp = self._file_stamp()
@@ -750,9 +879,16 @@ class IndexStore:
             if embedding_dim in self._vector_cache:
                 return self._vector_cache[embedding_dim]
 
+            has_cluster_col = self._has_column(conn, "artifacts", "cluster")
+            scope_cols = (
+                ", a.cluster AS cluster_val, LOWER(a.domain) AS domain_lower"
+                if has_cluster_col
+                else ", 'general' AS cluster_val, '' AS domain_lower"
+            )
             rows = conn.execute(
-                """
-                SELECT c.chunk_id, c.modality, LOWER(a.title) AS title_lower, c.embedding_blob
+                f"""
+                SELECT c.chunk_id, c.modality, LOWER(a.title) AS title_lower{scope_cols},
+                       c.embedding_blob
                 FROM chunks c
                 JOIN artifacts a ON a.artifact_id = c.artifact_id
                 WHERE c.embedding_dim = ?
@@ -765,10 +901,86 @@ class IndexStore:
             chunk_ids = tuple(str(r["chunk_id"]) for r in rows)
             modalities = tuple(str(r["modality"]) for r in rows)
             titles_lower = tuple(str(r["title_lower"]) for r in rows)
+            row_clusters = tuple(str(r["cluster_val"] or "general").lower() for r in rows)
+            domains_lower = tuple(str(r["domain_lower"] or "") for r in rows)
             matrix = np.vstack([np.frombuffer(r["embedding_blob"], dtype=np.float32) for r in rows])
-            entry = (chunk_ids, modalities, titles_lower, matrix)
+            entry = (chunk_ids, modalities, titles_lower, row_clusters, domains_lower, matrix)
             self._vector_cache[embedding_dim] = entry
             return entry
+
+    def backfill_artifact_clusters(
+        self,
+        *,
+        books_root: Path | None = None,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Populate domain, subfolder, and cluster columns for existing artifacts."""
+        if not self.db_path.exists():
+            return {"ok": True, "scanned": 0, "updated": 0, "clusters": {}, "dry_run": dry_run}
+        with self.connect(read_only=False) as conn:
+            self._ensure_schema(conn)
+            rows = conn.execute(
+                """
+                SELECT artifact_id, source_app, title, file_path, metadata_json,
+                       domain, subfolder, cluster
+                FROM artifacts
+                """
+            ).fetchall()
+            updates: list[tuple[str, str, str, str, str]] = []
+            cluster_counts: dict[str, int] = {}
+            for r in rows:
+                meta = json.loads(str(r["metadata_json"])) if r["metadata_json"] else {}
+                if not isinstance(meta, dict):
+                    meta = {}
+                dom, sub, clus = infer_artifact_classification(
+                    file_path=Path(str(r["file_path"])),
+                    source_app=str(r["source_app"]),
+                    title=str(r["title"]),
+                    books_root=books_root,
+                    metadata=meta,
+                )
+                cluster_counts[clus] = cluster_counts.get(clus, 0) + 1
+                changed = (
+                    str(r["domain"]) != dom
+                    or str(r["subfolder"]) != sub
+                    or str(r["cluster"]) != clus
+                    or meta.get("domain") != dom
+                    or meta.get("cluster") != clus
+                )
+                if changed:
+                    new_meta = dict(meta)
+                    new_meta["domain"] = dom
+                    if sub:
+                        new_meta["subfolder"] = sub
+                    new_meta["cluster"] = clus
+                    updates.append(
+                        (
+                            dom,
+                            sub,
+                            clus,
+                            json.dumps(new_meta, ensure_ascii=False, default=str),
+                            str(r["artifact_id"]),
+                        )
+                    )
+            if updates and not dry_run:
+                conn.executemany(
+                    """
+                    UPDATE artifacts
+                    SET domain = ?, subfolder = ?, cluster = ?, metadata_json = ?
+                    WHERE artifact_id = ?
+                    """,
+                    updates,
+                )
+                conn.commit()
+        if updates and not dry_run:
+            self.invalidate_vector_cache()
+        return {
+            "ok": True,
+            "scanned": len(rows),
+            "updated": len(updates),
+            "clusters": cluster_counts,
+            "dry_run": dry_run,
+        }
 
     def db_size_bytes(self) -> int:
         """Return combined on-disk byte footprint of sqlite3, -wal, and -shm files."""
@@ -835,7 +1047,7 @@ class IndexStore:
     ) -> None:
         """Insert or update a directed cross-reference edge inside SQLite WAL."""
         with self.connect(read_only=False) as conn:
-            conn.executescript(_SCHEMA_SQL)
+            self._ensure_schema(conn)
             conn.execute(
                 """
                 INSERT INTO xref_edges (from_xref_id, to_xref_id, relation, source_app)
@@ -982,7 +1194,7 @@ class IndexStore:
         """Commit one batch of concepts/edges/mentions/state rows in a single WAL transaction."""
         now = datetime.now(UTC).isoformat()
         with self.connect(read_only=False) as conn:
-            conn.executescript(_SCHEMA_SQL)
+            self._ensure_schema(conn)
             if concepts:
                 conn.executemany(
                     """
@@ -1053,6 +1265,8 @@ class IndexStore:
         max_concepts: int = 40,
         max_hops: int = 2,
         max_chunks: int = 200,
+        clusters: Collection[str] | None = None,
+        domains: Collection[str] | None = None,
     ) -> GraphContext:
         """Match query concepts, expand a bounded neighborhood, and return grounded chunks."""
         empty = GraphContext(concepts=[], edges=[], chunk_ids=[])
@@ -1066,18 +1280,46 @@ class IndexStore:
         with self.connect(read_only=True) as conn:
             if not self._graph_tables_ready(conn):
                 return empty
-            where = " OR ".join(["(LOWER(name) LIKE ? OR LOWER(summary) LIKE ?)"] * len(tokens))
+            has_cluster_col = self._has_column(conn, "artifacts", "cluster")
+            scope_clauses, scope_params = (
+                self._artifact_scope_sql("a", clusters=clusters, domains=domains)
+                if has_cluster_col
+                else ([], [])
+            )
+            where = " OR ".join(["(LOWER(c.name) LIKE ? OR LOWER(c.summary) LIKE ?)"] * len(tokens))
             params: list[Any] = []
             for token in tokens:
                 params.extend([f"%{token}%", f"%{token}%"])
+            if scope_clauses:
+                scope_sql = " AND ".join(scope_clauses)
+                seed_sql = (
+                    f"SELECT DISTINCT c.concept_id FROM concepts c "
+                    f"JOIN concept_mentions m ON m.concept_id = c.concept_id "
+                    f"JOIN artifacts a ON a.artifact_id = m.artifact_id "
+                    f"WHERE ({where}) AND {scope_sql} ORDER BY c.name LIMIT ?"
+                )
+                params.extend(scope_params)
+            else:
+                seed_sql = (
+                    f"SELECT c.concept_id FROM concepts c WHERE {where} ORDER BY c.name LIMIT ?"
+                )
             params.append(max_concepts)
-            seed_rows = conn.execute(
-                f"SELECT concept_id FROM concepts WHERE {where} ORDER BY name LIMIT ?",
-                params,
-            ).fetchall()
+            seed_rows = conn.execute(seed_sql, params).fetchall()
             collected = {str(r["concept_id"]) for r in seed_rows}
             if not collected:
                 return empty
+
+            allowed_concept_ids: set[str] | None = None
+            if scope_clauses:
+                scope_sql = " AND ".join(scope_clauses)
+                allowed_concept_ids = {
+                    str(r["concept_id"])
+                    for r in conn.execute(
+                        f"SELECT DISTINCT m.concept_id FROM concept_mentions m "
+                        f"JOIN artifacts a ON a.artifact_id = m.artifact_id WHERE {scope_sql}",
+                        scope_params,
+                    ).fetchall()
+                }
 
             frontier = list(collected)[:20]
             for _ in range(max(0, max_hops)):
@@ -1096,6 +1338,8 @@ class IndexStore:
                 next_frontier: list[str] = []
                 for row in neighbor_rows:
                     for cid in (str(row["from_concept_id"]), str(row["to_concept_id"])):
+                        if allowed_concept_ids is not None and cid not in allowed_concept_ids:
+                            continue
                         if cid not in collected:
                             collected.add(cid)
                             if len(collected) >= max_concepts:
@@ -1131,8 +1375,8 @@ class IndexStore:
                 FROM concept_edges e
                 JOIN concepts f ON f.concept_id = e.from_concept_id
                 JOIN concepts t ON t.concept_id = e.to_concept_id
-                WHERE e.from_concept_id IN ({id_placeholders})
-                   OR e.to_concept_id IN ({id_placeholders})
+                WHERE (e.from_concept_id IN ({id_placeholders})
+                   OR e.to_concept_id IN ({id_placeholders}))
                 ORDER BY e.weight DESC LIMIT 80
                 """,
                 [*ids, *ids],
@@ -1147,15 +1391,32 @@ class IndexStore:
                     "weight": float(r["weight"]),
                 }
                 for r in edge_rows
+                if allowed_concept_ids is None
+                or (
+                    str(r["from_concept_id"]) in allowed_concept_ids
+                    and str(r["to_concept_id"]) in allowed_concept_ids
+                )
             ]
 
-            chunk_rows = conn.execute(
-                f"""
-                SELECT DISTINCT chunk_id FROM concept_mentions
-                WHERE concept_id IN ({id_placeholders}) ORDER BY chunk_id LIMIT ?
-                """,
-                [*ids, max_chunks],
-            ).fetchall()
+            if scope_clauses:
+                scope_sql = " AND ".join(scope_clauses)
+                chunk_rows = conn.execute(
+                    f"""
+                    SELECT DISTINCT m.chunk_id FROM concept_mentions m
+                    JOIN artifacts a ON a.artifact_id = m.artifact_id
+                    WHERE m.concept_id IN ({id_placeholders}) AND {scope_sql}
+                    ORDER BY m.chunk_id LIMIT ?
+                    """,
+                    [*ids, *scope_params, max_chunks],
+                ).fetchall()
+            else:
+                chunk_rows = conn.execute(
+                    f"""
+                    SELECT DISTINCT chunk_id FROM concept_mentions
+                    WHERE concept_id IN ({id_placeholders}) ORDER BY chunk_id LIMIT ?
+                    """,
+                    [*ids, max_chunks],
+                ).fetchall()
             return GraphContext(
                 concepts=concepts,
                 edges=edges,
@@ -1245,7 +1506,7 @@ class IndexStore:
             return
         now = datetime.now(UTC).isoformat()
         with self.connect(read_only=False) as conn:
-            conn.executescript(_SCHEMA_SQL)
+            self._ensure_schema(conn)
             self._ensure_provenance_columns(conn)
             conn.executemany(
                 """
@@ -1326,7 +1587,7 @@ class IndexStore:
         if not nodes:
             return
         with self.connect(read_only=False) as conn:
-            conn.executescript(_SCHEMA_SQL)
+            self._ensure_schema(conn)
             self._ensure_provenance_columns(conn)
             conn.executemany(
                 """
@@ -1416,6 +1677,8 @@ class IndexStore:
         query_embedding: list[float] | None = None,
         *,
         top_k: int = 5,
+        clusters: Collection[str] | None = None,
+        domains: Collection[str] | None = None,
     ) -> list[dict[str, Any]]:
         """Rank RAPTOR summaries by lexical overlap plus optional embeddinggemma cosine."""
         if not self.db_path.exists():
@@ -1427,12 +1690,20 @@ class IndexStore:
         with self.connect(read_only=True) as conn:
             if not self._has_table(conn, "summary_nodes"):
                 return []
+            has_cluster_col = self._has_column(conn, "artifacts", "cluster")
+            scope_clauses, scope_params = (
+                self._artifact_scope_sql("a", clusters=clusters, domains=domains)
+                if has_cluster_col
+                else ([], [])
+            )
             where = " OR ".join(
                 ["(LOWER(s.title) LIKE ? OR LOWER(s.summary_text) LIKE ?)"] * len(tokens)
             )
             params: list[Any] = []
             for token in tokens:
                 params.extend([f"%{token}%", f"%{token}%"])
+            scope_sql = f" AND {' AND '.join(scope_clauses)}" if scope_clauses else ""
+            params.extend(scope_params)
             params.append(60)
             rows = conn.execute(
                 f"""
@@ -1440,7 +1711,7 @@ class IndexStore:
                        s.summary_text, s.embedding_blob, a.xref_id
                 FROM summary_nodes s
                 JOIN artifacts a ON a.artifact_id = s.artifact_id
-                WHERE {where} LIMIT ?
+                WHERE ({where}){scope_sql} LIMIT ?
                 """,
                 params,
             ).fetchall()
@@ -1473,17 +1744,44 @@ class IndexStore:
             scored.sort(key=lambda item: item[0], reverse=True)
             return [payload for _, payload in scored[:top_k]]
 
-    def concept_graph_data(self) -> tuple[dict[str, str], list[tuple[str, str, float]]]:
+    def concept_graph_data(
+        self,
+        *,
+        clusters: Collection[str] | None = None,
+        domains: Collection[str] | None = None,
+    ) -> tuple[dict[str, str], list[tuple[str, str, float]]]:
         """Return concept names and weighted edges for NetworkX Personalized PageRank."""
         if not self.db_path.exists():
             return {}, []
         with self.connect(read_only=True) as conn:
             if not self._graph_tables_ready(conn):
                 return {}, []
-            names = {
-                str(r["concept_id"]): str(r["name"])
-                for r in conn.execute("SELECT concept_id, name FROM concepts")
-            }
+            has_cluster_col = self._has_column(conn, "artifacts", "cluster")
+            scope_clauses, scope_params = (
+                self._artifact_scope_sql("a", clusters=clusters, domains=domains)
+                if has_cluster_col
+                else ([], [])
+            )
+            if scope_clauses:
+                scope_sql = " AND ".join(scope_clauses)
+                names = {
+                    str(r["concept_id"]): str(r["name"])
+                    for r in conn.execute(
+                        f"""
+                        SELECT DISTINCT c.concept_id, c.name
+                        FROM concepts c
+                        JOIN concept_mentions m ON m.concept_id = c.concept_id
+                        JOIN artifacts a ON a.artifact_id = m.artifact_id
+                        WHERE {scope_sql}
+                        """,
+                        scope_params,
+                    )
+                }
+            else:
+                names = {
+                    str(r["concept_id"]): str(r["name"])
+                    for r in conn.execute("SELECT concept_id, name FROM concepts")
+                }
             edges = [
                 (
                     str(r["from_concept_id"]),
@@ -1535,7 +1833,12 @@ class IndexStore:
             return [str(r["concept_id"]) for r in rows]
 
     def chunk_ids_for_concepts(
-        self, concept_ids: Collection[str], *, limit: int = 200
+        self,
+        concept_ids: Collection[str],
+        *,
+        limit: int = 200,
+        clusters: Collection[str] | None = None,
+        domains: Collection[str] | None = None,
     ) -> list[str]:
         """Return grounded chunk ids for a set of concepts (associative retrieval)."""
         ids = list(concept_ids)
@@ -1545,13 +1848,31 @@ class IndexStore:
         with self.connect(read_only=True) as conn:
             if not self._graph_tables_ready(conn):
                 return []
-            rows = conn.execute(
-                f"""
-                SELECT DISTINCT chunk_id FROM concept_mentions
-                WHERE concept_id IN ({placeholders}) ORDER BY chunk_id LIMIT ?
-                """,
-                [*ids, limit],
-            ).fetchall()
+            has_cluster_col = self._has_column(conn, "artifacts", "cluster")
+            scope_clauses, scope_params = (
+                self._artifact_scope_sql("a", clusters=clusters, domains=domains)
+                if has_cluster_col
+                else ([], [])
+            )
+            if scope_clauses:
+                scope_sql = " AND ".join(scope_clauses)
+                rows = conn.execute(
+                    f"""
+                    SELECT DISTINCT m.chunk_id FROM concept_mentions m
+                    JOIN artifacts a ON a.artifact_id = m.artifact_id
+                    WHERE m.concept_id IN ({placeholders}) AND {scope_sql}
+                    ORDER BY m.chunk_id LIMIT ?
+                    """,
+                    [*ids, *scope_params, limit],
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    f"""
+                    SELECT DISTINCT chunk_id FROM concept_mentions
+                    WHERE concept_id IN ({placeholders}) ORDER BY chunk_id LIMIT ?
+                    """,
+                    [*ids, limit],
+                ).fetchall()
             return [str(r["chunk_id"]) for r in rows]
 
     def chunk_ids_for_artifacts(
@@ -1572,7 +1893,14 @@ class IndexStore:
             ).fetchall()
             return [str(r["chunk_id"]) for r in rows]
 
-    def concept_seed_ids(self, query_text: str, *, limit: int = 12) -> list[str]:
+    def concept_seed_ids(
+        self,
+        query_text: str,
+        *,
+        limit: int = 12,
+        clusters: Collection[str] | None = None,
+        domains: Collection[str] | None = None,
+    ) -> list[str]:
         """Return concept ids whose name/summary matches the query, mention-count first."""
         if not self.db_path.exists():
             return []
@@ -1583,19 +1911,41 @@ class IndexStore:
         with self.connect(read_only=True) as conn:
             if not self._graph_tables_ready(conn):
                 return []
+            has_cluster_col = self._has_column(conn, "artifacts", "cluster")
+            scope_clauses, scope_params = (
+                self._artifact_scope_sql("a", clusters=clusters, domains=domains)
+                if has_cluster_col
+                else ([], [])
+            )
             where = " OR ".join(["(LOWER(c.name) LIKE ? OR LOWER(c.summary) LIKE ?)"] * len(tokens))
             params: list[Any] = []
             for token in tokens:
                 params.extend([f"%{token}%", f"%{token}%"])
-            params.append(limit)
-            rows = conn.execute(
-                f"""
-                SELECT c.concept_id FROM concepts c
-                LEFT JOIN concept_mentions m ON m.concept_id = c.concept_id
-                WHERE {where}
-                GROUP BY c.concept_id
-                ORDER BY COUNT(m.chunk_id) DESC, c.name LIMIT ?
-                """,
-                params,
-            ).fetchall()
+            if scope_clauses:
+                scope_sql = " AND ".join(scope_clauses)
+                params.extend(scope_params)
+                params.append(limit)
+                rows = conn.execute(
+                    f"""
+                    SELECT c.concept_id FROM concepts c
+                    JOIN concept_mentions m ON m.concept_id = c.concept_id
+                    JOIN artifacts a ON a.artifact_id = m.artifact_id
+                    WHERE ({where}) AND {scope_sql}
+                    GROUP BY c.concept_id
+                    ORDER BY COUNT(m.chunk_id) DESC, c.name LIMIT ?
+                    """,
+                    params,
+                ).fetchall()
+            else:
+                params.append(limit)
+                rows = conn.execute(
+                    f"""
+                    SELECT c.concept_id FROM concepts c
+                    LEFT JOIN concept_mentions m ON m.concept_id = c.concept_id
+                    WHERE {where}
+                    GROUP BY c.concept_id
+                    ORDER BY COUNT(m.chunk_id) DESC, c.name LIMIT ?
+                    """,
+                    params,
+                ).fetchall()
             return [str(r["concept_id"]) for r in rows]

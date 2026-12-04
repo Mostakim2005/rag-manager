@@ -120,11 +120,13 @@
 
   async function refreshCatalog() {
     const q = document.getElementById("filter-q").value.trim();
+    const cluster = document.getElementById("filter-cluster")?.value || "";
     const domain = document.getElementById("filter-domain").value;
     const fmt = document.getElementById("filter-format").value;
     const status = document.getElementById("filter-status").value;
     const params = new URLSearchParams({
       q,
+      cluster,
       domain,
       format: fmt,
       status,
@@ -215,7 +217,7 @@
         tdTitle.appendChild(el("div", "book-author", book.author));
 
         const tdDomain = el("td");
-        tdDomain.appendChild(el("div", "", book.domain));
+        tdDomain.appendChild(el("div", "", `${book.domain}${book.cluster ? ` · [${book.cluster}]` : ""}`));
         if (book.subfolder && book.subfolder !== ".") {
           tdDomain.appendChild(el("div", "book-author", book.subfolder));
         }
@@ -399,6 +401,8 @@
     evt.preventDefault();
     const query = document.getElementById("search-input").value.trim();
     if (!query) return;
+    const cluster = document.getElementById("search-cluster")?.value || null;
+    const domain = document.getElementById("search-domain")?.value.trim() || null;
     const modality = document.getElementById("search-modality").value || null;
     const title = document.getElementById("search-title").value.trim() || null;
     const ftsOnly = document.getElementById("search-fts").checked;
@@ -414,12 +418,14 @@
         body: JSON.stringify({
           query,
           top_k: 8,
+          cluster,
+          domain,
           modality,
           title,
           fts_only: ftsOnly,
         }),
       });
-      meta.textContent = `${res.count} hit(s) via ${res.mode}`;
+      meta.textContent = `${res.count} hit(s) via ${res.mode} (cluster: ${res.cluster || "all"})`;
       if (!res.hits.length) {
         box.appendChild(el("p", "muted", "No matching chunks found."));
         return;
@@ -429,6 +435,9 @@
         const body = el("div", "hit-body");
         const head = el("div", "hit-head");
         head.appendChild(el("strong", "", hit.title));
+        if (hit.cluster) {
+          head.appendChild(el("span", "badge badge-unembedded", hit.domain ? `${hit.cluster}:${hit.domain}` : hit.cluster));
+        }
         if (hit.page_number !== null) {
           head.appendChild(el("span", "badge badge-info", `p.${hit.page_number}`));
         }
@@ -487,8 +496,8 @@
       clearTimeout(filterTimer);
       filterTimer = setTimeout(resetAndLoad, 200);
     });
-    ["filter-domain", "filter-format", "filter-status"].forEach((id) => {
-      document.getElementById(id).addEventListener("change", resetAndLoad);
+    ["filter-cluster", "filter-domain", "filter-format", "filter-status"].forEach((id) => {
+      document.getElementById(id)?.addEventListener("change", resetAndLoad);
     });
 
     document.getElementById("btn-prev").addEventListener("click", () => {

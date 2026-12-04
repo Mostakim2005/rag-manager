@@ -128,10 +128,12 @@ class SearchRequest(BaseModel):
     top_k: int = Field(default=5, ge=1, le=50)
     title: str | None = None
     modality: str | None = None
+    cluster: str | None = None
+    domain: str | None = None
     fts_only: bool = False
     mode: str = "hybrid"
     rerank: bool | None = None
-    collection: str | None = None  # accepted for DeepTutor compatibility; index is shared
+    collection: str | None = None  # DeepTutor compat: maps valid cluster names if cluster omitted
 
 
 class GraphExtractRequest(BaseModel):
@@ -428,6 +430,7 @@ def create_app(
     def get_catalog(
         q: Annotated[str, Query()] = "",
         domain: Annotated[str, Query()] = "",
+        cluster: Annotated[str, Query()] = "",
         format: Annotated[str, Query()] = "ALL",
         status: Annotated[str, Query()] = "all",
         limit: Annotated[int, Query(ge=1, le=250)] = 80,
@@ -436,6 +439,7 @@ def create_app(
         return catalog_svc.query(
             q=q,
             domain=domain,
+            cluster=cluster,
             fmt=format,
             status=status,
             limit=limit,
@@ -537,12 +541,23 @@ def create_app(
     @app.post("/v1/search")
     @app.post("/retrieve")
     def post_search(body: SearchRequest) -> dict[str, Any]:
+        resolved_cluster = body.cluster
+        if resolved_cluster is None and body.collection:
+            from rag_manager.clusters import parse_cluster_filter
+
+            try:
+                if parse_cluster_filter(body.collection) is not None:
+                    resolved_cluster = body.collection
+            except ValueError:
+                resolved_cluster = None
         try:
             return svc.search(
                 body.query,
                 top_k=body.top_k,
                 title=body.title,
                 modality=body.modality,
+                cluster=resolved_cluster,
+                domain=body.domain,
                 fts_only=body.fts_only,
                 mode=body.mode,
                 rerank=body.rerank,

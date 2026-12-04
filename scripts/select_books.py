@@ -27,12 +27,22 @@ import pypdfium2 as pdfium
 from bs4 import BeautifulSoup
 
 from rag_manager.catalog import BookCatalogService
+from rag_manager.clusters import classify_book_cluster, parse_cluster_filter
 from rag_manager.config import RagConfig
 from rag_manager.connectors.books import _epub_spine_paths
 from rag_manager.graph import is_mojibake_text
 from rag_manager.service import RagService
 
-TrackName = Literal["all", "fast-epub", "foundations", "ee-physics", "ee-branches", "exam"]
+TrackName = Literal[
+    "all",
+    "fast-epub",
+    "foundations",
+    "ee-physics",
+    "ee-branches",
+    "cognition",
+    "general",
+    "exam",
+]
 
 _NON_CONCEPTUAL_RE = re.compile(
     r"\b(?:question\s*bank|test\s*paper|suggestions?|syllabus|program\s*brochure|"
@@ -89,6 +99,19 @@ _EXAM_RE = re.compile(
     r"\b(?:a[\s\-]*level|as\s+and\s+a\s+level|igcse|o[\s\-]*level|ap\s+physics|"
     r"ib\s+physics|hsc|ssc|admission|buet|ckruet|chhaya)\b",
     re.IGNORECASE,
+)
+_NOISY_NON_STEM_SUB_RE = re.compile(
+    r"(?:^|/)(?:forex(?:/.*)?|retina\s+english\s+qb|english\s+qbank|"
+    r"english\s+apex\s+pdf\s+book|politics\s+articles,webpdf|"
+    r"hamidur\s+rahman\s+commission\s+report|qna\s*,\s*fatwa\s+pdfs|wanted!.*)$",
+    re.IGNORECASE,
+)
+_SKIP_DEFAULT_DOMAINS = frozenset({"Fiction", "Miscellaneous", "MoonReader"})
+_COGNITION_DOMAINS = frozenset(
+    {"Thinking", "Learning", "iCanStudy", "Human Behaviour & Interaction", "Improving Myself"}
+)
+_GENERAL_STUDY_DOMAINS = frozenset(
+    {"Politics", "Money", "Business", "Islam", "General Knowledge", "Metapedia", "Bangla"}
 )
 _EE_BRANCH_MAP: dict[str, tuple[str, ...]] = {
     "circuit-analysis": ("Circuit Analysis",),
@@ -153,14 +176,18 @@ def _classify_track(book: dict[str, Any]) -> str:
         "iCanStudy",
     }:
         return "fast-epub"
+    if domain in _COGNITION_DOMAINS:
+        return "cognition"
     if _FOUNDATION_SERIES_RE.search(title) or sub in _FOUNDATION_SUBFOLDERS:
         return "foundations"
     if domain in {"Electrical Engineering", "Physics"} and (
         sub in _EE_SUBFOLDERS or sub in _FOUNDATION_SUBFOLDERS or not sub
     ):
         return "ee-physics"
-    if domain in {"Mathematics", "Computer Science", "Chemistry", "Thinking", "Learning"}:
+    if domain in {"Mathematics", "Computer Science", "Chemistry", "English", "Health"}:
         return "foundations"
+    if domain in _GENERAL_STUDY_DOMAINS or domain == "A Very Short Introduction":
+        return "general"
     return "other"
 
 
@@ -254,22 +281,27 @@ def select_candidates(
     *,
     track: TrackName = "all",
     domain: str = "",
+    cluster: str = "",
     limit: int = 15,
     per_branch: int = 2,
+    per_domain: int = 0,
     max_mb: float = 50.0,
     min_pages: int = 12,
     max_pages: int | None = None,
     allow_question_banks: bool = False,
+    allow_noisy_subfolders: bool = False,
     dedup_epub: bool = True,
+    books_root: Path | None = None,
 ) -> dict[str, Any]:
     """Scan E:\\Books catalog, apply selection & quality gates, and return shortlist."""
     effective_max_pages = (
         max_pages if max_pages is not None else (800 if track == "ee-branches" else 650)
     )
+    allowed_clusters = parse_cluster_filter(cluster or None)
     svc = RagService(RagConfig.from_environment())
     try:
         cat = BookCatalogService(
-            svc.config.books_root,
+            books_root if books_root is not None else svc.config.books_root,
             svc.store,
             database_manager_dir=svc.config.database_manager_dir,
         )
@@ -294,7 +326,7 @@ def select_candidates(
     rejected_samples: list[dict[str, str]] = []
     pool: list[dict[str, Any]] = []
 
-    domain_needle = domain.strip().lower()
+    domain_needles = [d.strip().lower() for d in domain.split(",") if d.strip()]
     for entry in raw_entries:
         fp = str(entry.get("path") or "")
         if not fp or fp.lower() in indexed_by_path:
@@ -303,13 +335,16 @@ def select_candidates(
         if fmt not in ("EPUB", "PDF"):
             continue
         entry_domain = str(entry.get("domain") or "Other")
-        if domain_needle and domain_needle not in entry_domain.lower():
+        if domain_needles and not any(n in entry_domain.lower() for n in domain_needles):
             continue
 
         title = str(entry.get("title") or Path(fp).stem)
         sub = str(entry.get("subfolder") or "")
         sub_clean = "" if sub == "." else sub
         norm_title = _normalize_title(title)
+        entry_cluster = classify_book_cluster(domain=entry_domain, subfolder=sub_clean, title=title)
+        if allowed_clusters is not None and entry_cluster not in allowed_clusters:
+            continue
 
         def _reject(
             reason: str, *, book_title: str = title, book_domain: str = entry_domain
@@ -320,6 +355,9 @@ def select_candidates(
                     {"title": book_title, "domain": book_domain, "reason": reason}
                 )
 
+        if not domain_needles and entry_domain in _SKIP_DEFAULT_DOMAINS:
+            _reject("non_study_default_domain")
+            continue
         if norm_title in indexed_titles:
             _reject("duplicate_already_indexed")
             continue
@@ -334,6 +372,9 @@ def select_candidates(
             continue
         if not allow_question_banks and _NON_CONCEPTUAL_RE.search(title):
             _reject("non_conceptual_exam_file")
+            continue
+        if not allow_noisy_subfolders and sub_clean and _NOISY_NON_STEM_SUB_RE.search(sub_clean):
+            _reject("non_conceptual_subfolder")
             continue
 
         size_bytes = int(entry.get("size_bytes") or 0)
@@ -353,9 +394,16 @@ def select_candidates(
             b_track = _classify_track(
                 {"domain": entry_domain, "subfolder": sub_clean, "title": title, "format": fmt}
             )
-            if track != "all" and b_track != track:
-                continue
-            if track == "all" and b_track == "other":
+            explicit_scope = bool(domain_needles or allowed_clusters is not None)
+            if track == "cognition":
+                if entry_cluster != "cognition":
+                    continue
+            elif track == "general":
+                if entry_cluster != "general" and entry_domain not in _GENERAL_STUDY_DOMAINS:
+                    continue
+            elif (track != "all" and b_track != track) or (
+                track == "all" and b_track == "other" and not explicit_scope
+            ):
                 continue
 
         pool.append(
@@ -363,6 +411,7 @@ def select_candidates(
                 "title": title,
                 "norm_title": norm_title,
                 "domain": entry_domain,
+                "cluster": entry_cluster,
                 "subfolder": sub_clean,
                 "format": fmt,
                 "size_mb": round(size_mb, 2),
@@ -372,7 +421,14 @@ def select_candidates(
             }
         )
 
-    track_rank = {"fast-epub": 0, "foundations": 1, "ee-physics": 2, "exam": 3}
+    track_rank = {
+        "fast-epub": 0,
+        "cognition": 1,
+        "foundations": 2,
+        "ee-physics": 3,
+        "general": 4,
+        "exam": 5,
+    }
     pool.sort(
         key=lambda b: (
             track_rank.get(b["track"], 9),
@@ -387,6 +443,7 @@ def select_candidates(
     selected: list[dict[str, Any]] = []
     seen_titles: set[str] = set()
     branch_counts: Counter[str] = Counter()
+    domain_counts: Counter[str] = Counter()
     for cand in pool:
         if len(selected) >= limit:
             break
@@ -395,6 +452,8 @@ def select_candidates(
             and cand["ee_branch"]
             and branch_counts[cand["ee_branch"]] >= per_branch
         ):
+            continue
+        if per_domain > 0 and domain_counts[cand["domain"]] >= per_domain:
             continue
         if cand["norm_title"] in seen_titles:
             rejections["duplicate_in_batch"] += 1
@@ -413,12 +472,14 @@ def select_candidates(
                 )
             continue
         seen_titles.add(cand["norm_title"])
+        domain_counts[cand["domain"]] += 1
         if cand["ee_branch"]:
             branch_counts[cand["ee_branch"]] += 1
         selected.append(
             {
                 "title": cand["title"],
                 "domain": cand["domain"],
+                "cluster": cand["cluster"],
                 "subfolder": cand["subfolder"],
                 "track": cand["track"],
                 "format": cand["format"],
@@ -432,6 +493,7 @@ def select_candidates(
         "ok": True,
         "generated_at": datetime.now(UTC).isoformat(),
         "track": track,
+        "cluster_filter": cluster or None,
         "domain_filter": domain or None,
         "limit": limit,
         "selected_count": len(selected),
@@ -445,10 +507,28 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Shortlist and pre-check E:\\Books for Stage 0.")
     parser.add_argument(
         "--track",
-        choices=("all", "fast-epub", "foundations", "ee-physics", "ee-branches", "exam"),
+        choices=(
+            "all",
+            "fast-epub",
+            "foundations",
+            "ee-physics",
+            "ee-branches",
+            "cognition",
+            "general",
+            "exam",
+        ),
         default="all",
     )
-    parser.add_argument("--domain", default="", help="Optional domain filter (e.g. Physics).")
+    parser.add_argument(
+        "--cluster",
+        default="",
+        help="Optional topic cluster filter: academic, cognition, general, or comma list.",
+    )
+    parser.add_argument(
+        "--domain",
+        default="",
+        help="Optional comma-separated domain filter (e.g. Physics,Thinking).",
+    )
     parser.add_argument("--limit", type=int, default=15)
     parser.add_argument(
         "--per-branch",
@@ -456,10 +536,17 @@ def main() -> int:
         default=2,
         help="Max books per EE branch when --track ee-branches is selected.",
     )
+    parser.add_argument(
+        "--per-domain",
+        type=int,
+        default=0,
+        help="Optional max books per catalog domain (0 = unlimited).",
+    )
     parser.add_argument("--max-mb", type=float, default=50.0)
     parser.add_argument("--min-pages", type=int, default=12)
     parser.add_argument("--max-pages", type=int, default=None)
     parser.add_argument("--allow-question-banks", action="store_true")
+    parser.add_argument("--allow-noisy-subfolders", action="store_true")
     parser.add_argument("--no-dedup-epub", action="store_true")
     parser.add_argument(
         "--out", default="", help="Write JSON manifest (e.g. data/book_batch.json)."
@@ -470,12 +557,15 @@ def main() -> int:
     result = select_candidates(
         track=args.track,
         domain=args.domain,
+        cluster=args.cluster,
         limit=max(1, args.limit),
         per_branch=max(1, args.per_branch),
+        per_domain=max(0, args.per_domain),
         max_mb=args.max_mb,
         min_pages=max(1, args.min_pages),
         max_pages=args.max_pages,
         allow_question_banks=args.allow_question_banks,
+        allow_noisy_subfolders=args.allow_noisy_subfolders,
         dedup_epub=not args.no_dedup_epub,
     )
 
@@ -495,7 +585,7 @@ def main() -> int:
         )
         for idx, b in enumerate(result["selected"], 1):
             print(
-                f"  {idx:2d}. [{b['track']}|{b['format']}|{b['size_mb']}MB] "
+                f"  {idx:2d}. [{b['cluster']}|{b['track']}|{b['format']}|{b['size_mb']}MB] "
                 f"{b['title']} ({b['domain']})"
             )
         if result["rejection_counts"]:
