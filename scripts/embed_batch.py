@@ -117,15 +117,25 @@ def main() -> int:
                 )
         else:
             failed += 1
+            err_msg = parsed.get("error") or proc.stderr[-160:]
             if not args.as_json:
-                print(
-                    f"[{_progress_bar(idx, total)}] {idx}/{total} | FAILED: {title} "
-                    f"({parsed.get('error', proc.stderr[-160:])})"
-                )
+                print(f"[{_progress_bar(idx, total)}] {idx}/{total} | FAILED: {title} ({err_msg})")
 
         with log_path.open("a", encoding="utf-8", newline="\n") as fh:
             fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
         results.append(entry)
+
+        # Abort cleanly if Ollama went offline instead of failing every remaining book.
+        if proc.returncode == 3 or "Ollama" in str(parsed.get("error", "")):
+            probe = RagService(RagConfig.from_environment())
+            try:
+                ollama_up = probe.embedder.health().reachable
+            finally:
+                probe.close()
+            if not ollama_up:
+                if not args.as_json:
+                    print("Ollama went offline mid-batch; stopping cleanly so you can resume.")
+                break
 
     summary = {
         "ok": failed == 0,

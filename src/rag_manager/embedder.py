@@ -131,7 +131,37 @@ class OllamaMultimodalClient:
             try:
                 resp = self._client.post("/api/embed", json=req_payload)
                 resp.raise_for_status()
-            except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+            except (
+                httpx.ConnectError,
+                httpx.ConnectTimeout,
+                httpx.ReadError,
+                httpx.WriteError,
+                httpx.RemoteProtocolError,
+            ) as exc:
+                # Retry once immediately on stale keep-alive socket resets (WinError 10054).
+                if isinstance(exc, (httpx.ReadError, httpx.WriteError, httpx.RemoteProtocolError)):
+                    try:
+                        resp = self._client.post("/api/embed", json=req_payload)
+                        resp.raise_for_status()
+                    except (httpx.ConnectError, httpx.ConnectTimeout) as conn_exc:
+                        exc = conn_exc
+                    except httpx.HTTPError as retry_exc:
+                        raise OllamaUnavailableError(
+                            f"Ollama embed request failed: {retry_exc}"
+                        ) from retry_exc
+                    else:
+                        data = resp.json()
+                        embeddings = data.get("embeddings")
+                        if not isinstance(embeddings, list) or not embeddings:
+                            raise OllamaUnavailableError(
+                                f"Ollama returned no embeddings for model {self.model}"
+                            ) from None
+                        return [
+                            [float(x) for x in item]
+                            for item in embeddings
+                            if isinstance(item, list)
+                        ]
+
                 now = time.monotonic()
                 cooldown_elapsed = (
                     self._last_wake_attempt == 0.0

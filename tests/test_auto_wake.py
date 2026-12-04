@@ -115,6 +115,24 @@ def test_embedder_respects_wake_cooldown_on_failure() -> None:
     assert calls["woke"] == 1
 
 
+def test_embedder_retries_once_on_read_error_socket_reset() -> None:
+    attempts = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            raise httpx.ReadError("WinError 10054 connection reset", request=request)
+        return httpx.Response(200, json={"embeddings": [[0.5, 0.5]]})
+
+    http_client = httpx.Client(
+        base_url="http://127.0.0.1:11434",
+        transport=httpx.MockTransport(handler),
+    )
+    embedder = OllamaMultimodalClient(delay_ms=0, client=http_client, auto_wake=False)
+    assert embedder.embed_text("reset recovery") == [0.5, 0.5]
+    assert attempts["n"] == 2
+
+
 def test_idle_timeout_and_stop_service_via_server_manager(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
