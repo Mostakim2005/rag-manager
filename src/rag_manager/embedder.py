@@ -5,10 +5,13 @@ from __future__ import annotations
 import base64
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
 import httpx
+
+from rag_manager.auto_wake import ensure_ollama_running, is_auto_wake_enabled
 
 
 class OllamaUnavailableError(RuntimeError):
@@ -55,6 +58,8 @@ class OllamaMultimodalClient:
         image_delay_ms: int = 0,
         timeout_seconds: float = 120.0,
         client: httpx.Client | None = None,
+        wake_callback: Callable[[], bool] | None = None,
+        auto_wake: bool | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.model = model
@@ -65,6 +70,14 @@ class OllamaMultimodalClient:
         self._lock = threading.Lock()
         self._owns_client = client is None
         self._client = client or httpx.Client(base_url=self.base_url, timeout=timeout_seconds)
+        if wake_callback is not None:
+            self._wake_callback: Callable[[], bool] | None = wake_callback
+        elif client is None and (auto_wake if auto_wake is not None else is_auto_wake_enabled()):
+            self._wake_callback = lambda: ensure_ollama_running(self.base_url)
+        else:
+            self._wake_callback = None
+        self._last_wake_attempt = 0.0
+        self._wake_cooldown_seconds = 30.0
 
     def close(self) -> None:
         """Close the underlying HTTPX client if owned by this instance."""
@@ -118,6 +131,25 @@ class OllamaMultimodalClient:
             try:
                 resp = self._client.post("/api/embed", json=req_payload)
                 resp.raise_for_status()
+            except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+                now = time.monotonic()
+                cooldown_elapsed = (
+                    self._last_wake_attempt == 0.0
+                    or now - self._last_wake_attempt >= self._wake_cooldown_seconds
+                )
+                can_wake = self._wake_callback is not None and cooldown_elapsed
+                if not can_wake or self._wake_callback is None:
+                    raise OllamaUnavailableError(f"Ollama embed request failed: {exc}") from exc
+                self._last_wake_attempt = now
+                if not self._wake_callback():
+                    raise OllamaUnavailableError(f"Ollama embed request failed: {exc}") from exc
+                try:
+                    resp = self._client.post("/api/embed", json=req_payload)
+                    resp.raise_for_status()
+                except httpx.HTTPError as retry_exc:
+                    raise OllamaUnavailableError(
+                        f"Ollama embed request failed after auto-wake: {retry_exc}"
+                    ) from retry_exc
             except httpx.HTTPError as exc:
                 raise OllamaUnavailableError(f"Ollama embed request failed: {exc}") from exc
 

@@ -168,6 +168,7 @@ flowchart LR
   * `src/rag_manager/connectors/anki.py :: extract_anki_note_artifact`
   * `src/rag_manager/transcribe.py :: transcribe_media_file`
   * `src/rag_manager/embedder.py :: OllamaMultimodalClient`
+  * `src/rag_manager/auto_wake.py :: ensure_ollama_running`
   * `src/rag_manager/db.py :: IndexStore`
   * `src/rag_manager/xref.py :: make_book_xref_id`
   * `src/rag_manager/mcp_server.py :: create_mcp_server`
