@@ -3,12 +3,25 @@
 from __future__ import annotations
 
 import json
+import threading
+import time
+from pathlib import Path
 
 import httpx
 import pytest
+from fastapi.testclient import TestClient
 
-from rag_manager.auto_wake import ensure_service_via_server_manager, is_auto_wake_enabled
+from rag_manager.auto_wake import (
+    ensure_service_via_server_manager,
+    get_idle_timeout_seconds,
+    is_auto_wake_enabled,
+    stop_service_via_server_manager,
+)
+from rag_manager.config import RagConfig
+from rag_manager.db import IndexStore
 from rag_manager.embedder import OllamaMultimodalClient, OllamaUnavailableError
+from rag_manager.server import create_app
+from rag_manager.service import RagService
 
 
 def test_auto_wake_disabled_by_default_under_pytest(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -100,3 +113,57 @@ def test_embedder_respects_wake_cooldown_on_failure() -> None:
     with pytest.raises(OllamaUnavailableError):
         embedder.embed_text("second")
     assert calls["woke"] == 1
+
+
+def test_idle_timeout_and_stop_service_via_server_manager(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("RAG_MANAGER_IDLE_TIMEOUT_SECONDS", raising=False)
+    assert get_idle_timeout_seconds() == 0.0
+
+    monkeypatch.setenv("RAG_MANAGER_IDLE_TIMEOUT_SECONDS", "120")
+    assert get_idle_timeout_seconds() == 120.0
+
+    stopped: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v1/services/reg-ollama/stop":
+            stopped.append(request.headers.get("authorization", ""))
+            return httpx.Response(200, json={"status": {"state": "stopped"}})
+        return httpx.Response(404)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        ok = stop_service_via_server_manager(
+            "reg-ollama",
+            server_manager_url="http://127.0.0.1:8790",
+            token="sm-tok",
+            http_client=client,
+        )
+    assert ok is True
+    assert stopped == ["Bearer sm-tok"]
+
+    cfg = RagConfig(
+        project_root=tmp_path,
+        db_path=tmp_path / "idle.sqlite3",
+        cache_dir=tmp_path / "cache",
+    )
+    svc = RagService(
+        cfg,
+        store=IndexStore(cfg.db_path),
+        embedder=OllamaMultimodalClient(delay_ms=0, auto_wake=False),
+    )
+    triggered = threading.Event()
+    app = create_app(
+        svc,
+        api_token="idle-tok",
+        expected_port=27130,
+        idle_timeout_seconds=0.1,
+        on_idle_shutdown=triggered.set,
+    )
+    with TestClient(app, base_url="http://127.0.0.1:27130") as test_client:
+        assert test_client.get("/health").status_code == 200
+        deadline = time.monotonic() + 2.0
+        while not triggered.is_set() and time.monotonic() < deadline:
+            time.sleep(0.02)
+    assert triggered.is_set()
+    svc.close()

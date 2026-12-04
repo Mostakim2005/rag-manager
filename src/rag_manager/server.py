@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hmac
 import json
 import mimetypes
@@ -21,6 +22,11 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Streamin
 from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import BaseModel, Field
 
+from rag_manager.auto_wake import (
+    get_idle_timeout_seconds,
+    is_auto_wake_enabled,
+    stop_service_via_server_manager,
+)
 from rag_manager.catalog import BookCatalogService
 from rag_manager.config import load_ecosystem_secrets
 from rag_manager.connectors.anki import AnkiUnavailableError
@@ -236,6 +242,8 @@ def create_app(
     *,
     api_token: str | None = None,
     expected_port: int | None = DEFAULT_PORT,
+    idle_timeout_seconds: float | None = None,
+    on_idle_shutdown: Callable[[], None] | None = None,
 ) -> FastAPI:
     """Build hardened loopback FastAPI app with REST routes, Web UI, and /mcp mount."""
     svc = service or RagService()
@@ -249,6 +257,20 @@ def create_app(
         database_manager_dir=svc.config.database_manager_dir,
     )
     job_manager = IngestJobManager(svc)
+    kg_mgr = KgPipelineManager(svc)
+    resolved_idle = (
+        max(0.0, float(idle_timeout_seconds))
+        if idle_timeout_seconds is not None
+        else get_idle_timeout_seconds()
+    )
+    last_activity = time.monotonic()
+
+    def _has_active_work() -> bool:
+        ingest_st = job_manager.status()
+        if ingest_st.get("active") is not None or bool(ingest_st.get("queued")):
+            return True
+        kg_st = kg_mgr.status(include_probes=False)
+        return kg_st.get("state") == "running"
 
     mcp_server = create_mcp_server(svc)
     mcp_app = mcp_server.streamable_http_app(
@@ -260,8 +282,29 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+        async def _idle_watchdog() -> None:
+            poll = min(15.0, max(0.05, resolved_idle / 4.0))
+            while True:
+                await asyncio.sleep(poll)
+                if time.monotonic() - last_activity < resolved_idle:
+                    continue
+                if _has_active_work():
+                    continue
+                if on_idle_shutdown is not None:
+                    await asyncio.to_thread(on_idle_shutdown)
+                return
+
+        watchdog_task: asyncio.Task[None] | None = None
         async with mcp_server.session_manager.run():
-            yield
+            if resolved_idle > 0 and on_idle_shutdown is not None:
+                watchdog_task = asyncio.create_task(_idle_watchdog())
+            try:
+                yield
+            finally:
+                if watchdog_task is not None and not watchdog_task.done():
+                    watchdog_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await watchdog_task
         job_manager.stop()
         if service is None:
             svc.close()
@@ -277,6 +320,7 @@ def create_app(
         request: Request,
         call_next: Callable[[Request], Awaitable[Response]],
     ) -> Response:
+        nonlocal last_activity
         path = request.url.path
         if not is_allowed_host(request.headers.get("host"), expected_port=expected_port):
             return JSONResponse(
@@ -302,6 +346,8 @@ def create_app(
             or path.startswith("/shared-libs/m3-tokens/")
         )
         if is_public_ui:
+            if path == "/":
+                last_activity = time.monotonic()
             return await call_next(request)
 
         presented = _extract_token(request)
@@ -318,6 +364,9 @@ def create_app(
                 status_code=401,
                 content={"ok": False, "error": "Unauthorized: valid Bearer token required"},
             )
+
+        if path != "/health" and not path.startswith(("/static/", "/shared-libs/")):
+            last_activity = time.monotonic()
 
         return await call_next(request)
 
@@ -543,8 +592,6 @@ def create_app(
         nodes = svc.store.get_summary_nodes(artifact_id=artifact_id, level=level, limit=limit)
         return {"ok": True, "count": len(nodes), "summaries": nodes}
 
-    kg_mgr = KgPipelineManager(svc)
-
     @app.get("/v1/kg/status")
     def get_kg_status(
         include_probes: Annotated[bool, Query()] = True,
@@ -748,8 +795,26 @@ def create_app(
 
 
 def run_server(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT) -> None:
-    """Start Uvicorn strictly on a loopback address."""
+    """Start Uvicorn strictly on a loopback address with idle auto-sleep."""
     if host not in LOOPBACK_HOSTS:
         raise ValueError(f"Refusing non-loopback bind host '{host}' (Trap 1)")
-    app = create_app(expected_port=port)
-    uvicorn.run(app, host=host, port=port, log_level="info")
+    svc = RagService()
+    server_holder: dict[str, uvicorn.Server] = {}
+
+    def _on_idle_shutdown() -> None:
+        if is_auto_wake_enabled():
+            stop_service_via_server_manager(
+                "reg-ollama",
+                server_manager_url=svc.config.server_manager_url,
+            )
+        srv = server_holder.get("server")
+        if srv is not None:
+            srv.should_exit = True
+
+    app = create_app(svc, expected_port=port, on_idle_shutdown=_on_idle_shutdown)
+    server = uvicorn.Server(uvicorn.Config(app, host=host, port=port, log_level="info"))
+    server_holder["server"] = server
+    try:
+        server.run()
+    finally:
+        svc.close()
