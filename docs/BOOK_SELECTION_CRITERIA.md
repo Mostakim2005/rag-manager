@@ -31,7 +31,7 @@
 | **Stage 5** | HippoRAG Associative Recall (`s5_hipporag_ready`) | **Automatic (Query-Time)** | NetworkX Personalized PageRank runs automatically at query time (`mode="associative"` and enriched `mode="hybrid"`) whenever `s1` or `s4` edges exist; deepens automatically as Stage 4 grows. | `src/rag_manager/graph.py :: personalized_pagerank` |
 | **Deferred** | Image Backfill & Manual Curation (`backfill_images`) | **Deferred (Time-Consuming)** | Backfill `page_image` chunks on diagram-heavy books via `backfill_images=True` (100% reuses cached text vectors) plus any manual OCR/curation. | `docs/DECISIONS_AND_TRAPS.md` -> `[DECISION: Text-Only-First-And-Skip-Scanned-PDFs]` |
 
-### [FLOW: Weak-Model-Book-Selection-And-Batch-Pipeline] | Aliases: select_books, embed_batch, non-frontier, weak model, automation, stage 0, stage 3, stage 4
+### [FLOW: Non-Frontier-Book-Selection-And-Batch-Pipeline] | Aliases: select_books, embed_batch, non-frontier, automation, stage 0, stage 3, stage 4
 > **1-Line Summary:** Deterministic two-step CLI workflow (`scripts/select_books.py` -> `scripts/embed_batch.py`) and copy-paste direct-harness prompt that lets any non-frontier model shortlist, quality-gate, embed, and hand off to Stage 3/4 KG automation without corrupting SQLite or wasting Ollama CPU.
 
 * **Track Priority Order (when `--track all` is used):**
