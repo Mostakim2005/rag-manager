@@ -32,7 +32,7 @@ from rag_manager.connectors.books import _epub_spine_paths
 from rag_manager.graph import is_mojibake_text
 from rag_manager.service import RagService
 
-TrackName = Literal["all", "fast-epub", "foundations", "ee-physics", "exam"]
+TrackName = Literal["all", "fast-epub", "foundations", "ee-physics", "ee-branches", "exam"]
 
 _NON_CONCEPTUAL_RE = re.compile(
     r"\b(?:question\s*bank|test\s*paper|suggestions?|syllabus|program\s*brochure|"
@@ -47,7 +47,11 @@ _ELEMENTARY_RE = re.compile(
 _ADVANCED_RE = re.compile(
     r"\b(?:graduate|phd|monograph|quantum\s+field\s+theory|solid\s+state\s+physics|"
     r"rf\s+engineering|vlsi|advanced\s+electrodynamics|applied\s+electromagnetics|"
-    r"power\s+system\s+analysis|jackson|peskin)\b",
+    r"power\s+system\s+analysis|power\s+generation,\s+operation\s+and\s+control|"
+    r"engineering\s+electrodynamics|high\s+voltage|semiconductor\s+(?:device\s+)?physics|"
+    r"modern\s+control\s+systems|control\s+systems\s+engineering|radar\s+handbook|"
+    r"converters,\s+applications,\s+and\s+design|protective\s+relaying|"
+    r"verilog|8086|arm\s+cortex|jackson|peskin|handbook)\b",
     re.IGNORECASE,
 )
 _FOUNDATION_SERIES_RE = re.compile(
@@ -86,7 +90,38 @@ _EXAM_RE = re.compile(
     r"ib\s+physics|hsc|ssc|admission|buet|ckruet|chhaya)\b",
     re.IGNORECASE,
 )
+_EE_BRANCH_MAP: dict[str, tuple[str, ...]] = {
+    "circuit-analysis": ("Circuit Analysis",),
+    "electrical-machines": ("Electrical Machines",),
+    "power-system-protection": ("Power System",),
+    "renewable-power": ("Power System/Renewable Energy",),
+    "communication-signals": ("Communication Engineering", "Signal and System"),
+    "digital-electronics": ("Electronics/Digital Electronics",),
+    "power-electronics": ("Electronics/Power Electronics",),
+    "analog-electronics": ("Electronics",),
+    "control-systems": ("Automation and Process Control",),
+    "instrumentation": ("Measurement and Instrumentation",),
+    "electromagnetism": ("Electromagnetism",),
+    "embedded-systems": ("Computer and Embedded Systems",),
+}
+
+_BEGINNER_HINT_RE = re.compile(
+    r"\b(?:complete\s+idiots|demystified|for\s+inventors|basics?|principles?|"
+    r"fundamentals?|introduct(?:ion|ory)|primer|101|getting\s+started|"
+    r"diagnose\s+and\s+fix|protection|transmission\s+and\s+distribution|"
+    r"power\s+plant|telecomm?|arduino)\b",
+    re.IGNORECASE,
+)
+
+
 _NORM_TITLE_RE = re.compile(r"[^a-z0-9]+")
+
+
+def _classify_ee_branch(subfolder: str) -> str | None:
+    for branch, subs in _EE_BRANCH_MAP.items():
+        if subfolder in subs:
+            return branch
+    return None
 
 
 def _normalize_title(value: str) -> str:
@@ -220,13 +255,17 @@ def select_candidates(
     track: TrackName = "all",
     domain: str = "",
     limit: int = 15,
+    per_branch: int = 2,
     max_mb: float = 50.0,
     min_pages: int = 12,
-    max_pages: int = 650,
+    max_pages: int | None = None,
     allow_question_banks: bool = False,
     dedup_epub: bool = True,
 ) -> dict[str, Any]:
     """Scan E:\\Books catalog, apply selection & quality gates, and return shortlist."""
+    effective_max_pages = (
+        max_pages if max_pages is not None else (800 if track == "ee-branches" else 650)
+    )
     svc = RagService(RagConfig.from_environment())
     try:
         cat = BookCatalogService(
@@ -303,13 +342,21 @@ def select_candidates(
             _reject("exceeds_max_mb")
             continue
 
-        b_track = _classify_track(
-            {"domain": entry_domain, "subfolder": sub_clean, "title": title, "format": fmt}
+        ee_branch = (
+            _classify_ee_branch(sub_clean) if entry_domain == "Electrical Engineering" else None
         )
-        if track != "all" and b_track != track:
-            continue
-        if track == "all" and b_track == "other":
-            continue
+        if track == "ee-branches":
+            if ee_branch is None:
+                continue
+            b_track = ee_branch
+        else:
+            b_track = _classify_track(
+                {"domain": entry_domain, "subfolder": sub_clean, "title": title, "format": fmt}
+            )
+            if track != "all" and b_track != track:
+                continue
+            if track == "all" and b_track == "other":
+                continue
 
         pool.append(
             {
@@ -321,6 +368,7 @@ def select_candidates(
                 "size_mb": round(size_mb, 2),
                 "file_path": fp,
                 "track": b_track,
+                "ee_branch": ee_branch,
             }
         )
 
@@ -329,6 +377,7 @@ def select_candidates(
         key=lambda b: (
             track_rank.get(b["track"], 9),
             0 if b["format"] == "EPUB" else 1,
+            0 if _BEGINNER_HINT_RE.search(b["title"]) else 1,
             0 if _FOUNDATION_SERIES_RE.search(b["title"]) else 1,
             b["size_mb"],
             b["title"].lower(),
@@ -337,9 +386,16 @@ def select_candidates(
 
     selected: list[dict[str, Any]] = []
     seen_titles: set[str] = set()
+    branch_counts: Counter[str] = Counter()
     for cand in pool:
         if len(selected) >= limit:
             break
+        if (
+            track == "ee-branches"
+            and cand["ee_branch"]
+            and branch_counts[cand["ee_branch"]] >= per_branch
+        ):
+            continue
         if cand["norm_title"] in seen_titles:
             rejections["duplicate_in_batch"] += 1
             continue
@@ -347,7 +403,7 @@ def select_candidates(
             Path(cand["file_path"]),
             cand["format"],
             min_pages=min_pages,
-            max_pages=max_pages,
+            max_pages=effective_max_pages,
         )
         if not ok:
             rejections[reason] += 1
@@ -357,6 +413,8 @@ def select_candidates(
                 )
             continue
         seen_titles.add(cand["norm_title"])
+        if cand["ee_branch"]:
+            branch_counts[cand["ee_branch"]] += 1
         selected.append(
             {
                 "title": cand["title"],
@@ -387,14 +445,20 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Shortlist and pre-check E:\\Books for Stage 0.")
     parser.add_argument(
         "--track",
-        choices=("all", "fast-epub", "foundations", "ee-physics", "exam"),
+        choices=("all", "fast-epub", "foundations", "ee-physics", "ee-branches", "exam"),
         default="all",
     )
     parser.add_argument("--domain", default="", help="Optional domain filter (e.g. Physics).")
     parser.add_argument("--limit", type=int, default=15)
+    parser.add_argument(
+        "--per-branch",
+        type=int,
+        default=2,
+        help="Max books per EE branch when --track ee-branches is selected.",
+    )
     parser.add_argument("--max-mb", type=float, default=50.0)
     parser.add_argument("--min-pages", type=int, default=12)
-    parser.add_argument("--max-pages", type=int, default=650)
+    parser.add_argument("--max-pages", type=int, default=None)
     parser.add_argument("--allow-question-banks", action="store_true")
     parser.add_argument("--no-dedup-epub", action="store_true")
     parser.add_argument(
@@ -407,6 +471,7 @@ def main() -> int:
         track=args.track,
         domain=args.domain,
         limit=max(1, args.limit),
+        per_branch=max(1, args.per_branch),
         max_mb=args.max_mb,
         min_pages=max(1, args.min_pages),
         max_pages=args.max_pages,

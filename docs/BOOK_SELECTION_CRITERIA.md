@@ -38,7 +38,14 @@
   1. `fast-epub` — Clean `.epub` primers in `A Very Short Introduction`, `Thinking`, `Learning`, `iCanStudy` (tiny files, fast CPU embedding, rich cross-book HippoRAG bridges).
   2. `foundations` — Grade 10 to 1st-year self-teaching series (*Demystified*, *Self-Teaching*, *Schaum*, *Head First*, *For Dummies*, *Cartoon/Manga Guide*, *No Bullshit Guide*, *Student's Guide*, *30-Second*) and core `Basic` / `Algebra` / `Calculus` / `General Chemistry` / `Programming Basics` folders.
   3. `ee-physics` — `Electrical Engineering` (`Electronics`, `Electromagnetism`, `Power System`, `Circuits`, `Digital`) and `Physics` (`Comprehensive Physics`, `Basic Physics`).
-  4. `exam` — `A-Level` / `IGCSE` / `AP` / `IB` / `HSC` / `Admission` material, gated strictly:
+  4. `ee-branches` — **2 beginner-level books per Electrical Engineering branch** (`--per-branch 2`, `--max-pages 800`), covering:
+     * **Electrical Machines** (transformers, generators, motors)
+     * **Power System & Protection** (transmission & distribution, protection circuits, power generation/plants) & **Renewable Power**
+     * **Communication Engineering & Signals/Systems**
+     * **Digital Electronics** & **Power Electronics** & **Analog Electronics**
+     * **Circuit Analysis**, **Control Systems**, **Measurement & Instrumentation**, **Electromagnetism**, and **Computer & Embedded Systems**
+     * *Strictly excludes* intermediate/advanced EE texts (*Applied Electromagnetics*, *Power System Analysis*, *Power Generation, Operation and Control*, *Engineering Electrodynamics*, *Protective Relaying*, *Converters, Applications, and Design*, *Modern Control Systems*, *Verilog HDL*, *8086*, *Handbooks*, and *Solutions*).
+  5. `exam` — `A-Level` / `IGCSE` / `AP` / `IB` / `HSC` / `Admission` material, gated strictly:
      * Minimum `12` PDF pages and `>= 300` selectable chars/page across interior body samples.
      * Rejects `is_mojibake_text == True`, Private-Use/control chars `> 1.5%`, and legacy ANSI/SutonnyMJ Bangla (`latin1_ext > 6%` with zero Unicode Bangla `\u0980-\u09ff`).
      * Excludes `Question Bank`, `Test Paper`, `Suggestions`, `Syllabus`, `Prospectus`, `Shuchipotro`, `CourseList`, `Course Calendar`, `MCQ`, `Viva`, `Solution Manual`, and `Formula Sheet` unless `--allow-question-banks` is passed.
@@ -55,6 +62,7 @@ uv run python scripts/select_books.py --track all --limit 15 --out data/book_bat
 #    Optional track-specific runs:
 #    uv run python scripts/select_books.py --track fast-epub --limit 15 --out data/book_batch.json
 #    uv run python scripts/select_books.py --track foundations --limit 15 --out data/book_batch.json
+#    uv run python scripts/select_books.py --track ee-branches --per-branch 2 --limit 24 --out data/book_batch.json
 #    uv run python scripts/select_books.py --track ee-physics --limit 10 --out data/book_batch.json
 #    uv run python scripts/select_books.py --track exam --limit 10 --out data/book_batch.json
 
@@ -74,7 +82,7 @@ uv run python cache/kg_harness.py list
 
 ```text
 === CHANGE ONLY THIS BLOCK ===
-TRACK = "all"            # "all" | "fast-epub" | "foundations" | "ee-physics" | "exam"
+TRACK = "all"            # "all" | "fast-epub" | "foundations" | "ee-physics" | "ee-branches" | "exam"
 DOMAIN = ""              # Optional domain filter, e.g. "Physics" or "Electrical Engineering"
 BATCH_SIZE = 15          # Keep <= 15 per run on CPU
 RUN_STAGE3_AFTER = False # Set True to also run Stage 3 RAPTOR via docs/KG_HARNESS_PROMPTS.md
