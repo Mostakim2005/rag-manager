@@ -77,6 +77,16 @@ def build_github_report() -> pathlib.Path:
     ]
 
     log_dir = pathlib.Path(".ci-logs")
+    known_keys = {key for key, _ in stage_catalog}
+    if log_dir.is_dir():
+        discovered = sorted(p.stem for p in log_dir.glob("*.status"))
+        extra_keys = [k for k in discovered if k not in known_keys]
+        if extra_keys and not any((log_dir / f"{k}.status").is_file() for k in known_keys):
+            stage_catalog = [(k, k.replace("-", " ").title()) for k in discovered]
+        else:
+            for k in extra_keys:
+                stage_catalog.append((k, k.replace("-", " ").title()))
+
     ledger_rows = []
     failed_logs = []
     failed_names = []
