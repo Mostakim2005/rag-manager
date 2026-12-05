@@ -1,8 +1,8 @@
 # Book Selection Criteria & 6-Stage Pipeline Guide (`BOOK_SELECTION_CRITERIA.md`)
-> **1-Line Summary:** Defines the Grade 10 to 1st-year university/engineering conceptual selection criteria, 3-cluster domain groupings (`academic`, `cognition`, `general`), text-layer quality filters, and operational split across Stages 0–5 for `RAG Manager`.
+> Defines the Grade 10 to 1st-year university/engineering conceptual selection criteria, 3-cluster domain groupings (`academic`, `cognition`, `general`), text-layer quality filters, and operational split across Stages 0–5 for `RAG Manager`.
 
-### [CRITERIA: Grade-10-To-First-Year-Conceptual-Rebuild] | Aliases: book selection, difficulty band, grade 10, first year university, engineering foundations, relearning
-> **1-Line Summary:** Select books that rebuild broad conceptual mastery and structured thinking from Grade 10 (IGCSE/O-Level) through A-Level and 1st-year university/engineering—excluding elementary primers and 2nd-year+/graduate specialist texts.
+### Grade 10 To First Year Conceptual Rebuild
+Select books that rebuild broad conceptual mastery and structured thinking from Grade 10 (IGCSE/O-Level) through A-Level and 1st-year university/engineering—excluding elementary primers and 2nd-year+/graduate specialist texts.
 
 * **Learner Context & Goal:** Rebuilding, retrieving, and reworking a broad conceptual knowledge base and analytical thinking habit after years away from formal study. Priority goes to books that build **intuition, mental models, core terminology, and foundational problem-solving** across STEM, computing, reasoning, human behaviour, and world/society literacy organized into three searchable clusters (`academic`, `cognition`, `general`).
 * **Target Difficulty Band:**
@@ -10,16 +10,16 @@
   * **Sweet Spot — Grade 10 → Grade 12 (A-Level / Pre-University) → 1st-Year University / Introductory Engineering:** Self-teaching guides (*Demystified*, *Wiley Self-Teaching Guides*, *Schaum's Outlines*, *Head First*, *For Dummies*, *Cartoon/Manga Guides*, *MIT Press Essential Knowledge*, *A Very Short Introduction*), IGCSE/A-Level core textbooks, 1st-year undergraduate intros (e.g., calculus, linear algebra, introductory physics/chemistry/biology, digital logic, programming basics), and foundational critical/systems thinking classics.
   * **Upper Bound — Strictly ≤ 1st-Year University:** **Exclude** 2nd-year+ specialization, upper-division or graduate theory (e.g., advanced electrodynamics, upper-division quantum/solid-state physics, deep DSP/RF engineering, graduate ML math), and standalone formula sheets or scanned solution manuals without conceptual exposition.
 
-### [FILTER: Technical-Text-Layer-And-Format-Gate] | Aliases: text_quality, mojibake, no_text, scanned pdf, epub, images none
-> **1-Line Summary:** Only enqueue clean-text EPUBs or text-layer PDFs (`text_quality == "ok"`) with `--images none` first; skip scanned-only PDFs (`no_text`) and garbled-font PDFs/EPUBs (`mojibake`).
+### Technical Text Layer And Format Gate
+Only enqueue clean-text EPUBs or text-layer PDFs (`text_quality == "ok"`) with `--images none` first; skip scanned-only PDFs (`no_text`) and garbled-font PDFs/EPUBs (`mojibake`).
 
-* **Format & Extraction Rules (`[DECISION: Text-Only-First-And-Skip-Scanned-PDFs]`):**
+* **Format & Extraction Rules (`Text Only First And Skip Scanned PDFs`):**
   1. **Clean Text Layer Required:** Verify sample body pages/chapters pass `is_mojibake_text(...) == False` and contain selectable text (`text_quality == "ok"`) before embedding. Known `mojibake` books (e.g., *Electricity Demystified*, *Electronics Demystified*, *SuperSimple Biology* EPUB) and `no_text` scanned PDFs are excluded from Stage 0 text-first batches.
   2. **Avoid Duplicate Formats:** When both `.epub` and `.pdf` exist for the same title and both have clean text, pick one canonical edition (preferring clean `.epub` for prose/self-teaching guides, or clean `.pdf` when layout/diagrams matter).
   3. **Thermal & Text-First Pacing:** Embed with `render_images="none"` (`--images none`) and `profile="cool"` (`OLLAMA_NUM_THREAD=6`) so multi-book batches finish cleanly on CPU without vision-encoding bottlenecks.
 
-### [PIPELINE: Six-Stage-Automation-And-Human-Gates] | Aliases: stage 0, stage 1, stage 2, stage 3, stage 4, stage 5, hipporag, raptor, structural, reranker, image backfill
-> **1-Line Summary:** Stage 0 triggers Stage 1 automatically and enables Stage 2; Stage 3 (RAPTOR) and Stage 4 (Learning-Ontology) are curated batch stages; Stage 5 (HippoRAG PPR) activates automatically; image backfill remains deferred.
+### Six Stage Automation And Human Gates
+Stage 0 triggers Stage 1 automatically and enables Stage 2; Stage 3 (RAPTOR) and Stage 4 (Learning-Ontology) are curated batch stages; Stage 5 (HippoRAG PPR) activates automatically; image backfill remains deferred.
 
 | Stage | Name | Automation Status | Trigger / Mechanism | Code Anchor |
 | :--- | :--- | :--- | :--- | :--- |
@@ -29,10 +29,10 @@
 | **Stage 3** | RAPTOR Summaries (`s3_raptor`) | **Curated Harness / Batch** | L0 section summaries (capped at 80 sections, 24k chars/section) + L1 book summary via `docs/KG_HARNESS_PROMPTS.md`, `cache/kg_harness.py`, or `kg-wizard`. | `src/rag_manager/kg_pipeline.py :: KgPipelineManager` |
 | **Stage 4** | Summary-First Learning-Ontology (`s4_ontology`) | **Curated Harness / Batch** | Extracts strict 6-relation edges (`PREREQUISITE_OF`, `DERIVED_FROM`, `ANALOGY_OF`, `CONTRASTS_WITH`, `SPECIAL_CASE_OF`, `APPLIES_TO`) from L0 summaries (`raptor_nodes > 0` gate). | `src/rag_manager/graph.py :: extract_summary_ontology` |
 | **Stage 5** | HippoRAG Associative Recall (`s5_hipporag_ready`) | **Automatic (Query-Time)** | NetworkX Personalized PageRank runs automatically at query time (`mode="associative"` and enriched `mode="hybrid"`) whenever `s1` or `s4` edges exist; deepens automatically as Stage 4 grows. | `src/rag_manager/graph.py :: personalized_pagerank` |
-| **Deferred** | Image Backfill & Manual Curation (`backfill_images`) | **Deferred (Time-Consuming)** | Backfill `page_image` chunks on diagram-heavy books via `backfill_images=True` (100% reuses cached text vectors) plus any manual OCR/curation. | `docs/DECISIONS_AND_TRAPS.md` -> `[DECISION: Text-Only-First-And-Skip-Scanned-PDFs]` |
+| **Deferred** | Image Backfill & Manual Curation (`backfill_images`) | **Deferred (Time-Consuming)** | Backfill `page_image` chunks on diagram-heavy books via `backfill_images=True` (100% reuses cached text vectors) plus any manual OCR/curation. | `docs/DECISIONS_AND_TRAPS.md` -> `Text Only First And Skip Scanned PDFs` |
 
-### [FLOW: Non-Frontier-Book-Selection-And-Batch-Pipeline] | Aliases: select_books, embed_batch, non-frontier, automation, stage 0, stage 3, stage 4, cluster, academic, cognition, general
-> **1-Line Summary:** Deterministic two-step CLI workflow (`scripts/select_books.py` -> `scripts/embed_batch.py`) with 3-cluster isolation (`academic`, `cognition`, `general`), non-STEM conceptual guards, and copy-paste direct-harness prompt for any non-frontier model.
+### Non Frontier Book Selection And Batch Pipeline
+Deterministic two-step CLI workflow (`scripts/select_books.py` -> `scripts/embed_batch.py`) with 3-cluster isolation (`academic`, `cognition`, `general`), non-STEM conceptual guards, and copy-paste direct-harness prompt for any non-frontier model.
 
 * **3-Cluster Topic Grouping (`src/rag_manager/clusters.py`):**
   * **`academic`**: `Physics`, `Mathematics`, `Electrical Engineering`, `Chemistry`, `Computer Science`, `English` (conceptual/grammar), `Health` (`HSC`/`A Level Biology`), `Admission`, `10 Minute School`, `General Knowledge/Earth and Environmental Science`, and STEM/computing VSI titles.

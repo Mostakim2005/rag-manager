@@ -1,5 +1,5 @@
 # System Architecture & Visual Flows (`ARCHITECTURE.md`)
-> **1-Line Summary:** Single living visual map of `RAG Manager` (`rag-manager`), explaining its Python `uv` multimodal stack, Pentagram connector boundaries, SQLite WAL FTS5+vector schema, and extension recipes.
+> Single living visual map of `RAG Manager` (`rag-manager`), explaining its Python `uv` multimodal stack, Pentagram connector boundaries, SQLite WAL FTS5+vector schema, and extension recipes.
 
 ## 1. High-Level Visual System Map
 * **Plain-English Overview:** Five independent study apps keep ownership of their own files while sending change events or letting `RAG Manager` watch their folders. `RAG Manager` chunks text, renders PDF/diagram images, transcribes lecture audio via Groq Whisper v3, embeds content with Ollama `embeddinggemma-2:440m`, and serves unified hybrid search + `xref_id` cross-links over `127.0.0.1:27130` (REST + `/mcp`) and `--json` CLI.
@@ -66,8 +66,8 @@ flowchart TB
 
 ## 3. Core Subsystems & Visual Feature Flows
 
-### [SUBSYSTEM: Zero-Context-Discovery-And-Bearer-Auth] | Aliases: ecosystem-registry, ecosystem-secrets, auth, loopback guard, ui_token
-> **1-Line Summary:** Resolves sibling apps, ports, and toolchains from `ecosystem-registry.json`, injects ephemeral per-run `ui_token` for same-origin Web UI calls, and validates `Authorization: Bearer` tokens from `ecosystem-secrets.json` while blocking cross-origin browser requests and DNS rebinding.
+### Zero Context Discovery And Bearer Auth
+Resolves sibling apps, ports, and toolchains from `ecosystem-registry.json`, injects ephemeral per-run `ui_token` for same-origin Web UI calls, and validates `Authorization: Bearer` tokens from `ecosystem-secrets.json` while blocking cross-origin browser requests and DNS rebinding.
 * **Plain-English Walkthrough:** On startup, `config.py` reads `LOCAL_ECOSYSTEM_REGISTRY` (default `%USERPROFILE%\.local\share\ecosystem-registry.json`) and `LOCAL_ECOSYSTEM_SECRETS` (`%USERPROFILE%\.local\share\ecosystem-secrets.json`), caching service URLs and persistent tokens in memory while minting a volatile `ui_token` for the browser dashboard (`/`). Every HTTP/MCP request is checked for loopback-only `Host`, rejected if an external `Origin` header appears (or any `Origin` at all on `/mcp` and `/v1/ingest/event`), and verified in constant time against the persistent Bearer token or Web UI token (`/mcp` accepts persistent tokens only). Static assets and rendered page PNGs are path-confined with `_resolve_confined`.
 * **Code Anchors:**
   * `src/rag_manager/config.py :: load_ecosystem_registry`
@@ -80,8 +80,8 @@ flowchart TB
   * `src/rag_manager/server.py :: verify_loopback_request`
   * `src/rag_manager/server.py :: create_app`
 
-### [SUBSYSTEM: Loopback-Web-UI-And-Queue] | Aliases: web ui, catalog join, book covers, sse stream, embed queue, pause resume cancel, power plan, diagram lightbox, cluster filter
-> **1-Line Summary:** Joins `E:\Books\catalogs\catalog_index.json`, `Database Manager` pre-indexed EPUB cover offsets, shared `E:\Books\catalogs\covers\` PDF thumbnails, 3-cluster (`academic`/`cognition`/`general`) & domain metadata, and SQLite state; streams `~0.5 s` SSE queue progress; and controls Light/Dark themes and Windows power schemes from one FastAPI page.
+### Loopback Web UI And Queue
+Joins `E:\Books\catalogs\catalog_index.json`, `Database Manager` pre-indexed EPUB cover offsets, shared `E:\Books\catalogs\covers\` PDF thumbnails, 3-cluster (`academic`/`cognition`/`general`) & domain metadata, and SQLite state; streams `~0.5 s` SSE queue progress; and controls Light/Dark themes and Windows power schemes from one FastAPI page.
 * **Plain-English Walkthrough:** Opening `http://127.0.0.1:27130/` serves the zero-build Vanilla UI with `rag-ui-token` and dynamically updated `<meta name="color-scheme">` overriding `m3-tokens.css`. `BookCatalogService` joins `catalog_index.json` and `Database Manager/data/book/local_library.json` (read-only) against `IndexStore.get_indexed_books_by_path`, while `/v1/assets/book-cover` streams EPUB covers directly from `.epub` zips and lazily caches PDF Page-1 JPEGs under `E:\Books\catalogs\covers\`. `GET /v1/jobs/stream` uses a condition variable to push queue/chunk progress via SSE at `~0.45 s` intervals while active (zero idle polling, pausing when the browser tab is hidden) inside a full scrollable queue list.
 
 ```mermaid
@@ -127,8 +127,8 @@ flowchart LR
   * `src/rag_manager/webui/static/app.js :: renderQueueState`
   * `src/rag_manager/webui/static/app.js :: connectJobStream`
 
-### [FLOW: Multimodal-Ingest-And-Xref-Sync] | Aliases: ingest pipeline, embeddinggemma-2, groq whisper, xref_id, rrf
-> **1-Line Summary:** Ingests changed notes, diagrams, boards, PDFs, Anki cards, or lecture media incrementally by content hash, writes multimodal embeddings and `xref_id` edges into SQLite WAL, and exposes them instantly across the Pentagram.
+### Multimodal Ingest And Xref Sync
+Ingests changed notes, diagrams, boards, PDFs, Anki cards, or lecture media incrementally by content hash, writes multimodal embeddings and `xref_id` edges into SQLite WAL, and exposes them instantly across the Pentagram.
 * **Plain-English Walkthrough:** When a file event arrives (watcher or `POST /v1/ingest/event`), the connector extracts canonical frontmatter (`xref_id`, `source_app`, `source_uri`), classifies `domain`, `subfolder`, and `cluster` (`academic` | `cognition` | `general` via `src/rag_manager/clusters.py`), hashes the payload, and skips unchanged items. New or modified text chunks, rendered PDF/diagram PNG frames, or Groq Whisper transcript segments are embedded via Ollama `127.0.0.1:11434` (`embeddinggemma-2:440m`) and committed inside one SQLite WAL transaction alongside `xref_edges`.
 
 ```mermaid
@@ -174,8 +174,8 @@ flowchart LR
   * `src/rag_manager/mcp_server.py :: create_mcp_server`
   * `src/rag_manager/cli.py :: app`
 
-### [SUBSYSTEM: Centralized-Concept-Graph-And-HippoRAG-Retrieval] | Aliases: lightrag, learning ontology, hipporag, pagerank, raptor, associative, summary, mcp
-> **1-Line Summary:** Incremental concept extraction over already-embedded SQLite chunks feeds Learning-Ontology edges, NetworkX Personalized PageRank associative recall, and optional RAPTOR `Section -> Book -> Concept` summaries into `hybrid|graph|associative|summary` retrieval shared by CLI, REST `/retrieve`, and `/mcp`.
+### Centralized Concept Graph And HippoRAG Retrieval
+Incremental concept extraction over already-embedded SQLite chunks feeds Learning-Ontology edges, NetworkX Personalized PageRank associative recall, and optional RAPTOR `Section -> Book -> Concept` summaries into `hybrid|graph|associative|summary` retrieval shared by CLI, REST `/retrieve`, and `/mcp`.
 * **Plain-English Walkthrough:** `ConceptGraphExtractor` reads only `artifacts` + `chunks` from the WAL DB, skips chunks whose `(chunk_id, content_hash, pass)` is already in `concept_extraction_state`, and commits bounded batches of concepts/edges/mentions. Every artifact stores inferred `domain`, `subfolder`, and `cluster` (`academic` | `cognition` | `general` via `src/rag_manager/clusters.py`), letting callers keep cross-domain bridges (`cluster="all"` or `"academic,cognition"`) or enforce strict cluster boundaries across FTS5, vector scoring, RAPTOR summaries, and HippoRAG Personalized PageRank (`cluster="academic"`). The zero-LLM structural pass handles headings/TOC/`[[wikilinks]]`/Anki fronts; the opt-in cloud LLM pass emits `PREREQUISITE_OF`/`DERIVED_FROM`/`ANALOGY_OF`/`CONTRASTS_WITH`/`SPECIAL_CASE_OF`/`APPLIES_TO` edges. Graph mode restricts RRF to grounded chunks; hybrid keeps its original ranking and attaches graph/PPR enrichment, so DeepTutor's `RagManagerPipeline` needs only `mode=` (and optional `cluster=`/`collection=`) to opt in.
 * **Code Anchors:**
   * `src/rag_manager/clusters.py :: classify_book_cluster`, `:: infer_artifact_classification`, `:: parse_cluster_filter`
