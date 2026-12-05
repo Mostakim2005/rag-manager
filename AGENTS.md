@@ -2,6 +2,8 @@
 > Inherits universal operating rules, tool routing, security boundaries, and delivery workflow from global `AGENTS.md`. Do not duplicate those rules here.
 
 ## 1. Run & Recover
+- **Health & Diagnostics:** `.\doctor.bat` (or `.\doctor.bat --json`, `.\doctor.bat --smoke`)
+- **Full Runbook & CLI Guide:** `docs/RUNBOOK.md`
 - **CLI health check:** `uv run rag-manager health --json`
 - **Start / stop persistent service:** `server-manager start|stop reg-ragmanager` (`127.0.0.1:27130`, `/mcp`). Never use `IsDaemon=true` for persistent servers.
 - **Run tests:** `uv run pytest -q`
@@ -29,8 +31,8 @@
 - `.github/workflows/` — `ci.yml` (uv setup, ruff, mypy, pytest, `validate-repo.py`).
 - `src/rag_manager/` — `config.py`, `db.py`, `embedder.py`, `xref.py`, `service.py`, `transcribe.py`, `graph.py`, `reranker.py`, `clusters.py`, `benchmark.py`, `ingest/`, `connectors/`, `server.py`, `mcp_server.py`, `cli.py`.
 - `tests/` — Pytest unit and integration tests with offline fixture mocks.
-- `scripts/` — `validate-repo.py`, `report-ci-failure.py` (shared helpers excluded from ruff).
-- `docs/` — Plain Markdown documentation (`PRODUCT.md`, `ARCHITECTURE.md`, `DECISIONS_AND_TRAPS.md`, `modules/implementation-plan.md`, `modules/book-selection-criteria.md`, `modules/kg-harness-prompts.md`).
+- `scripts/` — `doctor.py`, `embed_batch.py`, `kg_diagnose.py`, `select_books.py`, `validate-repo.py`, `report-ci-failure.py` (shared helpers excluded from ruff).
+- `docs/` — Plain Markdown documentation (`PRODUCT.md`, `ARCHITECTURE.md`, `DECISIONS_AND_TRAPS.md`, `RUNBOOK.md`, `modules/implementation-plan.md`, `modules/book-selection-criteria.md`, `modules/kg-harness-prompts.md`).
 - `preview/` — On-demand interactive HTML previews only.
 
 ## 5. Critical Trap Warnings
