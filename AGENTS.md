@@ -13,7 +13,8 @@
 - **Verification Mode:** `GitHub-First (Remote Target: https://github.com/Mostakim2005/rag-manager)`
 - **Runtime / Stack:** Python 3.12+ (`uv`), FastAPI + Uvicorn (loopback HTTP + Streamable `/mcp`), Typer (`--json` CLI), SQLite WAL (FTS5 + vector cosine / RRF).
 - **Target OS / Output:** Windows x64 (`uv run rag-manager`, registered in `%USERPROFILE%\.local\bin` and `ecosystem-registry.json`).
-- **Shared Libraries & Local Ports:** Service at `127.0.0.1:27130` (`/mcp`). Contract: `C:\Users\kazir\Documents\Agentic Harness\Index & Flowcharts\ECOSYSTEM_INTEGRATION_CONTRACT.md` (v2.0.0); registry `%USERPROFILE%\.local\share\ecosystem-registry.json`; secrets `%USERPROFILE%\.local\share\ecosystem-secrets.json`. Dependencies: Ollama `:11434` (`embeddinggemma-2:440m`), Obsidian Agent Manager `:27125`, Obsidian Local REST API `:27124`, AnkiConnect `:8765`, DeepTutor `:8001`, CLIProxyAPI `:8317`, `ffmpeg`/`ffprobe`, Groq Whisper v3.
+- **Shared Libraries & Local Ports:** Service at `127.0.0.1:27130` (`/mcp`). Contracts: `@contract :: rag-and-decisions`, `@contract :: topology-and-ports`, `@contract :: discovery-and-security` (`@pc-manager/contracts/rag-and-decisions.md`); registry `%USERPROFILE%\.local\share\ecosystem-registry.json`; secrets `%USERPROFILE%\.local\share\ecosystem-secrets.json`. Dependencies: Ollama `:11434` (`embeddinggemma-2:440m`), Obsidian Agent Manager `:27125`, Obsidian Local REST API `:27124`, AnkiConnect `:8765`, DeepTutor `:8001`, CLIProxyAPI `:8317`, `ffmpeg`/`ffprobe`, Groq Whisper v3.
+- **Integrates With:** `DeepTutor` (`:8001`), `Obsidian Agent Manager` (`:27125`), `GaussBoard`, `Mermaid Manager`, `AnkiConnect` (`:8765`), `Anki Pentagram Bridge` (`:8766`), `Ollama` (`:11434`), `@contract :: pentagram-interop` (`@pc-manager/initiatives/pentagram-rag-completion.md`)
 
 ## 3. Verification & Build Commands
 *(Mirrored in `.github/workflows/ci.yml`.)*
@@ -29,7 +30,7 @@
 - `src/rag_manager/` — `config.py`, `db.py`, `embedder.py`, `xref.py`, `service.py`, `transcribe.py`, `graph.py`, `reranker.py`, `clusters.py`, `benchmark.py`, `ingest/`, `connectors/`, `server.py`, `mcp_server.py`, `cli.py`.
 - `tests/` — Pytest unit and integration tests with offline fixture mocks.
 - `scripts/` — `validate-repo.py`, `report-ci-failure.py` (shared helpers excluded from ruff).
-- `docs/` — Plain Markdown documentation (`PRODUCT.md`, `ARCHITECTURE.md`, `DECISIONS_AND_TRAPS.md`, `BOOK_SELECTION_CRITERIA.md`, `KG_HARNESS_PROMPTS.md`).
+- `docs/` — Plain Markdown documentation (`PRODUCT.md`, `ARCHITECTURE.md`, `DECISIONS_AND_TRAPS.md`, `modules/implementation-plan.md`, `modules/book-selection-criteria.md`, `modules/kg-harness-prompts.md`).
 - `preview/` — On-demand interactive HTML previews only.
 
 ## 5. Critical Trap Warnings

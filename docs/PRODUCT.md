@@ -5,7 +5,8 @@
 * **What This App Does (Plain English):** `RAG Manager` is the central brain connecting your five study applications (**Obsidian `Nihon` vault**, **GaussBoard**, **Mermaid Manager**, **DeepTutor**, and **Anki Desktop**) plus your textbook library (`E:\Books`) and audio/video lectures. Instead of copying notes or PDFs into separate databases that drift out of sync, every app keeps ownership of its own files while `RAG Manager` indexes text, diagrams, PDF pages, handwritten board exports, flashcards, and Groq Whisper audio transcripts in one shared index and resolves cross-references (`xref_id`) across all five apps.
 * **How It Must Feel to Use:** Instant local search (`<50 ms` FTS5 + vector hybrid), zero duplicate files, silent background/event-triggered re-indexing whenever you edit a note/board/diagram/deck, and scriptable CLI (`--json`) + MCP control for DeepTutor and coding agents.
 
-## 2. Features & Planned Roadmap (`ECOSYSTEM_INTEGRATION_CONTRACT.md` v2.0.0)
+## 2. Active Features (Do Not Break)
+*(Aligned with `@contract :: rag-and-decisions` and `@contract :: pentagram-interop`; phased details and deferred queue live in [implementation-plan.md](modules/implementation-plan.md).)*
 
 ### Multimodal SQLite Hybrid Search
 Indexes book text chunks and rendered PDF page images using SQLite WAL FTS5 + Ollama `embeddinggemma-2:440m` multimodal embeddings cached as an in-memory `float32` matrix, ranked via RRF with optional 3-cluster (`academic`, `cognition`, `general`) and `domain` isolation.
@@ -57,13 +58,18 @@ Widens hybrid search to the top-40 RRF candidate pool and reranks it back to the
 * **Verified By:** `tests/test_concept_graph.py :: test_reranker_lexical_http_and_service_search`, `tests/test_stage2_rerank_benchmark.py :: test_local_lexical_benchmark_shows_before_and_after`, `tests/test_stage2_rerank_benchmark.py :: test_live_http_cross_encoder_reranking`, `tests/test_stage2_rerank_benchmark.py :: test_http_failure_falls_back_to_baseline`
 * **Benchmark:** `uv run rag-manager benchmark-reranker --mode local_lexical --top-k 3 --top-n 40` (offline FTS5-only, 5 study queries across EE / Physics / Biology / Thinking / Economics). For a live cross-encoder: `uv run rag-manager benchmark-reranker --mode http --url http://127.0.0.1:<port>/rerank --model BAAI/bge-reranker-v2-m3 --top-k 3 --top-n 40`.
 
-## 3. Planned Roadmap & Wishlist
-
 ### Centralized LightRAG Concept Graph
-Add a LightRAG-style incremental concept graph with Learning-Ontology edge types, HippoRAG Personalized PageRank associative recall, and optional RAPTOR hierarchical summary trees inside `RAG Manager`'s SQLite WAL database alongside existing artifact-level `xref_edges`, serving DeepTutor (`:8001`), Obsidian, Anki, and MCP/CLI agents over `:27130` without duplicating book indexes.
-* **User Intention:** Build deep conceptual understanding and intuition across 1,000-page textbooks on a CPU-only Ryzen 5 5600G + 16 GB RAM machine—combining always-on zero-LLM local structural links (TOC, headings, `[[wikilinks]]`, Anki fronts), opt-in LightRAG extraction with learning-specific edges (`PREREQUISITE_OF`, `DERIVED_FROM`, `ANALOGY_OF`, `CONTRASTS_WITH`, `SPECIAL_CASE_OF`, `APPLIES_TO`), fast `NetworkX` Personalized PageRank (HippoRAG) multi-hop recall, optional RAPTOR zoom-in/zoom-out summary nodes, and Antigravity on-demand synthesis into Obsidian `Nihon`.
+Adds a LightRAG-style incremental concept graph with Learning-Ontology edge types, HippoRAG Personalized PageRank associative recall, and optional RAPTOR hierarchical summary trees inside `RAG Manager`'s SQLite WAL database alongside existing artifact-level `xref_edges`, serving DeepTutor (`:8001`), Obsidian, Anki, and MCP/CLI agents over `:27130` without duplicating book indexes.
+* **User Intention:** Build deep conceptual understanding and intuition across 1,000-page textbooks on a CPU-only Ryzen 5 5600G + 16 GB RAM machine—combining always-on zero-LLM local structural links (TOC, headings, `[[wikilinks]]`, Anki fronts), opt-in LightRAG/Learning-Ontology extraction (`PREREQUISITE_OF`, `DERIVED_FROM`, `ANALOGY_OF`, `CONTRASTS_WITH`, `SPECIAL_CASE_OF`, `APPLIES_TO`), fast `NetworkX` Personalized PageRank (HippoRAG) multi-hop recall, and optional RAPTOR zoom-in/zoom-out summary nodes.
 * **Verified By:** `tests/test_concept_graph.py :: test_structural_pass_extracts_headings_toc_wikilinks_and_anki_fronts`, `tests/test_concept_graph.py :: test_extractor_resumes_by_hash_and_runs_both_passes`, `tests/test_concept_graph.py :: test_learning_ontology_relations_are_canonicalized`, `tests/test_concept_graph.py :: test_personalized_pagerank_ranks_seed_neighborhood`, `tests/test_concept_graph.py :: test_associative_and_summary_modes`, `tests/test_concept_graph.py :: test_raptor_summarization_is_resumable_with_mocked_llm`, `tests/test_concept_graph.py :: test_rest_retrieve_supports_associative_and_summary_modes`, `tests/test_concept_graph.py :: test_mcp_exposes_graph_tools`
+
+## 3. Planned Roadmap & Wishlist
+*(Execution plan and verification checklist live in [implementation-plan.md](modules/implementation-plan.md).)*
 
 ### Switchable RAM And SSD Vector Backend
 Make `RAG Manager`'s vector retrieval backend switchable/auto-tiered between the existing in-memory `float32` RAM matrix and SSD-backed vector search (`sqlite-vec`, memory-mapped `float16`/`int8` slabs, or SQLite-filtered per-book/subject slices) so hundreds to thousands of 1,000-page books never exhaust 16 GB RAM.
 * **User Intention:** Keep `<50 ms` RAM speed for active study shelves while letting large multi-hundred-book libraries stay fast and low-RAM on SSD without migrating away from single-file SQLite WAL.
+
+### Scanned PDF OCR And Image Pass
+Dedicated opt-in OCR / rendered-page pipeline for scanned-only (`no_text`) PDFs skipped during Stage 0 text-first batches.
+* **User Intention:** Keep Stage 0 batches fast on CPU while providing a clean, resumable path to index scanned books later.

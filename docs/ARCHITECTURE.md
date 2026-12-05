@@ -201,3 +201,7 @@ Incremental concept extraction over already-embedded SQLite chunks feeds Learnin
 * **To add a new MCP tool or CLI subcommand:**
   1. Implement the pure service function in `src/rag_manager/service.py` first (headless core).
   2. Expose thin wrappers in `src/rag_manager/mcp_server.py`, `src/rag_manager/server.py`, and `src/rag_manager/cli.py` (with `--json` output and exit codes `0`/`1`/`2`/`3`).
+
+## 5. Productizable Interop Standard & Ecosystem Contracts
+* **Open Standards:** Exposes FastAPI REST (`/health`, `/v1/*`, `/retrieve`), Streamable HTTP `/mcp`, and Typer `--json` CLI with zero hardcoded personal paths (resolving peers and toolchains from `ecosystem-registry.json` and `ecosystem-secrets.json`).
+* **Cross-Repo Contracts & Roadmap:** `@contract :: rag-and-decisions`, `@contract :: pentagram-interop`, `@contract :: discovery-and-security` (`@pc-manager/contracts/rag-and-decisions.md`, `@pc-manager/initiatives/pentagram-rag-completion.md`); detailed pipeline & deferred roadmap in [implementation-plan.md](modules/implementation-plan.md).

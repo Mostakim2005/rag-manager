@@ -160,9 +160,9 @@ def main() -> int:
             "uv run python scripts/kg_diagnose.py --stage embedding",
             "uv run rag-manager kg-status --json",
             'uv run rag-manager search "<query>" --cluster academic --fts-only --json',
-            "Stage 3 (RAPTOR): use docs/KG_HARNESS_PROMPTS.md (STAGE='raptor') "
+            "Stage 3 (RAPTOR): use docs/modules/kg-harness-prompts.md (STAGE='raptor') "
             "or uv run python cache/kg_harness.py list",
-            "Stage 4 (Ontology): use docs/KG_HARNESS_PROMPTS.md (STAGE='summary_ontology') "
+            "Stage 4 (Ontology): use docs/modules/kg-harness-prompts.md (STAGE='summary_ontology') "
             "+ data/_kg4_commit.py",
         ],
     }

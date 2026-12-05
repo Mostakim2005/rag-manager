@@ -1,4 +1,4 @@
-# Book Selection Criteria & 6-Stage Pipeline Guide (`BOOK_SELECTION_CRITERIA.md`)
+# Book Selection Criteria & 6-Stage Pipeline Guide (`book-selection-criteria.md`)
 > Defines the Grade 10 to 1st-year university/engineering conceptual selection criteria, 3-cluster domain groupings (`academic`, `cognition`, `general`), text-layer quality filters, and operational split across Stages 0–5 for `RAG Manager`.
 
 ### Grade 10 To First Year Conceptual Rebuild
@@ -26,10 +26,10 @@ Stage 0 triggers Stage 1 automatically and enables Stage 2; Stage 3 (RAPTOR) and
 | **Stage 0** | Multimodal / Text Embedding (`s0_embedded`) | **Manual Batch Trigger** | Enqueue curated book list (`rag-manager ingest-book --images none --profile cool` or Web UI Queue) using Ollama `embeddinggemma-2:440m` while tagging `domain`, `subfolder`, and `cluster` (`academic` \| `cognition` \| `general`). | `src/rag_manager/ingest/pipeline.py :: ingest_book_file` |
 | **Stage 1** | Structural Concept Pass (`s1_structural`) | **Automatic on Stage 0** | Runs immediately inside `RagService.ingest_book` whenever `status == "indexed"` (CLI, REST, and Web UI Queue all route here). Zero LLM cost. | `src/rag_manager/service.py :: RagService.ingest_book` |
 | **Stage 2** | Top-40 Contextual Reranking (`s2_reranker_ready`) | **Automatic (Query-Time)** | Marked ready for every `s0_embedded` book with `text_quality == "ok"`. Enabled via `RAG_MANAGER_RERANKER_ENABLED=true` (`RAG_MANAGER_RERANKER_TOP_N=40`). | `src/rag_manager/reranker.py :: create_reranker` |
-| **Stage 3** | RAPTOR Summaries (`s3_raptor`) | **Curated Harness / Batch** | L0 section summaries (capped at 80 sections, 24k chars/section) + L1 book summary via `docs/KG_HARNESS_PROMPTS.md`, `cache/kg_harness.py`, or `kg-wizard`. | `src/rag_manager/kg_pipeline.py :: KgPipelineManager` |
+| **Stage 3** | RAPTOR Summaries (`s3_raptor`) | **Curated Harness / Batch** | L0 section summaries (capped at 80 sections, 24k chars/section) + L1 book summary via [kg-harness-prompts.md](kg-harness-prompts.md), `cache/kg_harness.py`, or `kg-wizard`. | `src/rag_manager/kg_pipeline.py :: KgPipelineManager` |
 | **Stage 4** | Summary-First Learning-Ontology (`s4_ontology`) | **Curated Harness / Batch** | Extracts strict 6-relation edges (`PREREQUISITE_OF`, `DERIVED_FROM`, `ANALOGY_OF`, `CONTRASTS_WITH`, `SPECIAL_CASE_OF`, `APPLIES_TO`) from L0 summaries (`raptor_nodes > 0` gate). | `src/rag_manager/graph.py :: extract_summary_ontology` |
 | **Stage 5** | HippoRAG Associative Recall (`s5_hipporag_ready`) | **Automatic (Query-Time)** | NetworkX Personalized PageRank runs automatically at query time (`mode="associative"` and enriched `mode="hybrid"`) whenever `s1` or `s4` edges exist; deepens automatically as Stage 4 grows. | `src/rag_manager/graph.py :: personalized_pagerank` |
-| **Deferred** | Image Backfill & Manual Curation (`backfill_images`) | **Deferred (Time-Consuming)** | Backfill `page_image` chunks on diagram-heavy books via `backfill_images=True` (100% reuses cached text vectors) plus any manual OCR/curation. | `docs/DECISIONS_AND_TRAPS.md` -> `Text Only First And Skip Scanned PDFs` |
+| **Deferred** | Image Backfill & Manual Curation (`backfill_images`) | **Deferred (Time-Consuming)** | Backfill `page_image` chunks on diagram-heavy books via `backfill_images=True` (100% reuses cached text vectors) plus any manual OCR/curation. | [DECISIONS_AND_TRAPS.md](../DECISIONS_AND_TRAPS.md) (`Text Only First And Skip Scanned PDFs`) |
 
 ### Non Frontier Book Selection And Batch Pipeline
 Deterministic two-step CLI workflow (`scripts/select_books.py` -> `scripts/embed_batch.py`) with 3-cluster isolation (`academic`, `cognition`, `general`), non-STEM conceptual guards, and copy-paste direct-harness prompt for any non-frontier model.
@@ -88,11 +88,11 @@ CLUSTER = ""             # Optional: "academic" | "cognition" | "general" | "aca
 DOMAIN = ""              # Optional comma-separated domain filter, e.g. "Thinking,Learning"
 PER_DOMAIN = 0           # Optional per-domain cap (e.g. 2 or 4 when mixing multiple domains)
 BATCH_SIZE = 10          # Keep <= 10-15 per round on CPU (e.g. 2 rounds x 10 = 20 books)
-RUN_STAGE3_AFTER = False # Set True to also run Stage 3 RAPTOR via docs/KG_HARNESS_PROMPTS.md
+RUN_STAGE3_AFTER = False # Set True to also run Stage 3 RAPTOR via docs/modules/kg-harness-prompts.md
 === END EDIT BLOCK ===
 
 Work inside C:\Users\kazir\Documents\Agentic Harness\RAG Manager.
-Follow docs/BOOK_SELECTION_CRITERIA.md strictly. Do NOT invent your own file list or call external LLM APIs for Stage 0.
+Follow docs/modules/book-selection-criteria.md strictly. Do NOT invent your own file list or call external LLM APIs for Stage 0.
 
 1. Run `uv run rag-manager health --json` and verify `ollama.reachable` is true (if false, stop and tell the user to start Ollama via Server Manager).
 2. Generate the pre-checked manifest (dry-run, read-only):
@@ -105,5 +105,5 @@ Follow docs/BOOK_SELECTION_CRITERIA.md strictly. Do NOT invent your own file lis
    `uv run python scripts/kg_diagnose.py --stage embedding --note "<summary of failure>"`
    which saves a diagnostic Markdown report to %USERPROFILE%\Downloads\.
 6. Run `uv run rag-manager kg-status --json` and report: embedded count, skipped count, failed count, and any Downloads diagnostic path.
-7. If `RUN_STAGE3_AFTER == True`, follow `docs/KG_HARNESS_PROMPTS.md` (`STAGE = "raptor"`) for the newly embedded books (ensuring :27130 is stopped first before writing RAPTOR/ontology directly to SQLite).
+7. If `RUN_STAGE3_AFTER == True`, follow `docs/modules/kg-harness-prompts.md` (`STAGE = "raptor"`) for the newly embedded books (ensuring :27130 is stopped first before writing RAPTOR/ontology directly to SQLite).
 ```

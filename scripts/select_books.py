@@ -1,6 +1,6 @@
 """Select and pre-check unembedded books from E:\\Books for Stage 0 text-first embedding.
 
-Applies the rules in ``docs/BOOK_SELECTION_CRITERIA.md``:
+Applies the rules in ``docs/modules/book-selection-criteria.md``:
   * Grade 10 -> 1st-year university conceptual difficulty band
   * Strict EPUB-first deduplication (drops duplicate .pdf when .epub exists)
   * Fast body-page text-layer + Unicode + is_mojibake_text pre-check (no DB writes)
