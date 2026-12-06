@@ -8,7 +8,7 @@
 - **Start / stop persistent service:** `server-manager start|stop reg-ragmanager` (`127.0.0.1:27130`, `/mcp`). Never use `IsDaemon=true` for persistent servers.
 - **Run tests:** `uv run pytest -q`
 - **Smoke check:** `python scripts/validate-repo.py` and `uv run ruff check src tests`.
-- **Doc Impact Check:** `python "%USERPROFILE%\.agent-templates\skills\repo-sync\scripts\doc_graph.py" impact --git-diff .`
+- **Doc Impact Check:** `python "%USERPROFILE%\.agent-framework\skills\repo-sync\scripts\doc_graph.py" impact --git-diff .`
 
 ## 2. Repository Identity & Stack
 - **Project Name:** RAG Manager

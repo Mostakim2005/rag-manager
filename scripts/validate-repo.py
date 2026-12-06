@@ -23,12 +23,19 @@ def iter_non_fenced_lines(md_file: pathlib.Path):
             yield idx, line
 
 
+def resolve_repo_root() -> pathlib.Path:
+    script_parent = pathlib.Path(__file__).resolve().parent.parent
+    if (script_parent / ".git").exists() or (script_parent / "AGENTS.md").is_file():
+        return script_parent
+    return pathlib.Path(".").resolve()
+
+
 def main() -> int:
-    root = pathlib.Path(".")
+    root = resolve_repo_root()
     errors = []
 
     tracked_proc = subprocess.run(
-        ["git", "ls-files"], capture_output=True, text=True, check=False
+        ["git", "ls-files"], cwd=str(root), capture_output=True, text=True, check=False
     )
     tracked = tracked_proc.stdout.splitlines() if tracked_proc.returncode == 0 else []
 
@@ -103,7 +110,7 @@ def main() -> int:
                 )
 
     for md_path in scan_targets:
-        rel = md_path.as_posix()
+        rel = md_path.relative_to(root).as_posix()
         for idx, line in iter_non_fenced_lines(md_path):
             for cm in colon_anchor_re.finditer(line):
                 f_path = cm.group(1) or cm.group(3)

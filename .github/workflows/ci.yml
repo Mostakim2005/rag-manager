@@ -71,6 +71,35 @@ jobs:
           set -eo pipefail
           python3 scripts/validate-repo.py 2>&1 | tee .ci-logs/05-structure-docs.log
 
+      - name: 10. Doc & Tag Staleness Advisory (Non-Blocking)
+        if: "!cancelled()"
+        shell: bash
+        run: |
+          if command -v python3 >/dev/null 2>&1 && python3 -c "import sys" >/dev/null 2>&1; then
+            PYTHON_BIN=python3
+          else
+            PYTHON_BIN=python
+          fi
+          "$PYTHON_BIN" - <<'PY' || true
+          import pathlib, subprocess
+          def git(*args):
+              return subprocess.run(["git", *args], capture_output=True, text=True, check=False).stdout.strip()
+          missing_core = [d for d in ("docs/PRODUCT.md", "docs/DECISIONS_AND_TRAPS.md", "docs/ARCHITECTURE.md") if not pathlib.Path(d).is_file()]
+          if missing_core:
+              print(f"::warning::Missing core docs: {', '.join(missing_core)}. Consider running repo-bootstrap/repo-sync.")
+          last_doc = git("log", "-n", "1", "--format=%H", "--", "docs/", "README.md", "AGENTS.md")
+          n = int(git("rev-list", "--count", f"{last_doc}..HEAD") or 0) if last_doc else int(git("rev-list", "--count", "HEAD") or 0)
+          is_tag = "${{ startsWith(github.ref, 'refs/tags/v') || github.event_name == 'release' }}" == "true"
+          if is_tag and n > 0:
+              print(f"::warning::Release tag bumped with {n} commit(s) since last docs/ update. Consider running repo-sync.")
+          elif n >= 5:
+              print(f"::warning::{n} non-doc commit(s) since last docs/ update. Consider running docs-update / repo-sync.")
+          else:
+              print("Doc freshness check passed.")
+          if is_tag and (not pathlib.Path("docs/RUNBOOK.md").is_file() or not pathlib.Path("scripts/doctor.py").is_file()):
+              print("::warning::Release tag missing docs/RUNBOOK.md or scripts/doctor.py. Consider running ops-kit.")
+          PY
+
       - name: Generate patch-ready CI failure report
         if: failure()
         shell: bash
