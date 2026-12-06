@@ -23,9 +23,9 @@ Stage 0 triggers Stage 1 automatically and enables Stage 2; Stage 3 (RAPTOR) and
 
 | Stage | Name | Automation Status | Trigger / Mechanism | Code Anchor |
 | :--- | :--- | :--- | :--- | :--- |
-| **Stage 0** | Multimodal / Text Embedding (`s0_embedded`) | **Manual Batch Trigger** | Enqueue curated book list (`rag-manager ingest-book --images none --profile cool` or Web UI Queue) using Ollama `embeddinggemma-2:440m` while tagging `domain`, `subfolder`, and `cluster` (`academic` \| `cognition` \| `general`). | `src/rag_manager/ingest/pipeline.py :: ingest_book_file` |
+| **Stage 0** | Multimodal / Text Embedding (`s0_embedded`) | **Manual Batch Trigger** | Enqueue curated book list (`scripts/embed_batch.py` or `rag-manager ingest-book --images none --profile cool`) using Ollama `embeddinggemma-2:440m` while tagging `domain`, `subfolder`, and `cluster` (`academic` \| `cognition` \| `general`). | `src/rag_manager/ingest/pipeline.py :: ingest_book_file` |
 | **Stage 1** | Structural Concept Pass (`s1_structural`) | **Automatic on Stage 0** | Runs immediately inside `RagService.ingest_book` whenever `status == "indexed"` (CLI, REST, and Web UI Queue all route here). Zero LLM cost. | `src/rag_manager/service.py :: RagService.ingest_book` |
-| **Stage 2** | Top-40 Contextual Reranking (`s2_reranker_ready`) | **Automatic (Query-Time)** | Marked ready for every `s0_embedded` book with `text_quality == "ok"`. Enabled via `RAG_MANAGER_RERANKER_ENABLED=true` (`RAG_MANAGER_RERANKER_TOP_N=40`). | `src/rag_manager/reranker.py :: create_reranker` |
+| **Stage 2** | Top-40 Contextual Reranking (`s2_reranker_ready`) | **Automatic (Package + Query-Time)** | Verified automatically at the end of `scripts/embed_batch.py` (`s2_reranker_ready` + live Stage 2 reranker smoke benchmark), and applied at query time via `RAG_MANAGER_RERANKER_ENABLED=true` (`RAG_MANAGER_RERANKER_TOP_N=40`). | `src/rag_manager/reranker.py :: create_reranker` |
 | **Stage 3** | RAPTOR Summaries (`s3_raptor`) | **Curated Harness / Batch** | L0 section summaries (capped at 80 sections, 24k chars/section) + L1 book summary via [kg-harness-prompts.md](kg-harness-prompts.md), `cache/kg_harness.py`, or `kg-wizard`. | `src/rag_manager/kg_pipeline.py :: KgPipelineManager` |
 | **Stage 4** | Summary-First Learning-Ontology (`s4_ontology`) | **Curated Harness / Batch** | Extracts strict 6-relation edges (`PREREQUISITE_OF`, `DERIVED_FROM`, `ANALOGY_OF`, `CONTRASTS_WITH`, `SPECIAL_CASE_OF`, `APPLIES_TO`) from L0 summaries (`raptor_nodes > 0` gate). | `src/rag_manager/graph.py :: extract_summary_ontology` |
 | **Stage 5** | HippoRAG Associative Recall (`s5_hipporag_ready`) | **Automatic (Query-Time)** | NetworkX Personalized PageRank runs automatically at query time (`mode="associative"` and enriched `mode="hybrid"`) whenever `s1` or `s4` edges exist; deepens automatically as Stage 4 grows. | `src/rag_manager/graph.py :: personalized_pagerank` |
@@ -67,11 +67,11 @@ uv run python scripts/select_books.py --track all --limit 10 --out data/book_bat
 #    uv run python scripts/select_books.py --track ee-branches --per-branch 2 --limit 24 --out data/book_batch.json
 #    uv run python scripts/select_books.py --track exam --limit 10 --out data/book_batch.json
 
-# 2. Check Ollama is online (127.0.0.1:11434) and verify Stage 0->1 runner
+# 2. Check Ollama is online (127.0.0.1:11434) and run Stage 0 -> Stage 1 -> Stage 2 sequentially
 uv run rag-manager health --json
 uv run python scripts/embed_batch.py --manifest data/book_batch.json --profile cool --images none
 
-# 3. Verify embedding/text health (writes Downloads\ report ONLY if anomalies exist or requested)
+# 3. Optional standalone Stage 0/3/4 diagnostic check (embed_batch.py runs Stage 2 + auto-diagnoses anomalies)
 uv run python scripts/kg_diagnose.py --stage embedding --json
 
 # 4. Hand off to Stage 3 (RAPTOR) and Stage 4 (Learning-Ontology)
@@ -98,12 +98,10 @@ Follow docs/modules/book-selection-criteria.md strictly. Do NOT invent your own 
 2. Generate the pre-checked manifest (dry-run, read-only):
    `uv run python scripts/select_books.py --track <TRACK> --cluster "<CLUSTER>" --domain "<DOMAIN>" --per-domain <PER_DOMAIN> --limit <BATCH_SIZE> --out data/book_batch.json --json`
 3. Inspect `selected` and `rejection_counts` in `data/book_batch.json`. If `selected_count == 0`, report the rejection reasons and stop.
-4. Embed Stage 0 -> Stage 1 sequentially using thermal-safe defaults:
+4. Embed Stage 0 -> Stage 1 -> Stage 2 sequentially as one package using thermal-safe defaults:
    `uv run python scripts/embed_batch.py --manifest data/book_batch.json --profile cool --images none`
-   (This automatically skips already-indexed books, forwards via :27130 if running, or runs direct WAL-safe ingestion if stopped, and automatically runs Stage 1 structural extraction.)
-5. If any book fails or has `mojibake` / `no_text`, run:
-   `uv run python scripts/kg_diagnose.py --stage embedding --note "<summary of failure>"`
-   which saves a diagnostic Markdown report to %USERPROFILE%\Downloads\.
+   (This skips already-indexed books, forwards via :27130 if running or runs direct WAL-safe ingestion if stopped, triggers Stage 1 structural extraction automatically, and runs the Stage 2 readiness + reranker benchmark check right after.)
+5. If any book fails or has `mojibake` / `no_text`, `embed_batch.py` invokes `scripts/kg_diagnose.py --stage embedding` automatically (saving a diagnostic Markdown report to `%USERPROFILE%\Downloads\`).
 6. Run `uv run rag-manager kg-status --json` and report: embedded count, skipped count, failed count, and any Downloads diagnostic path.
 7. If `RUN_STAGE3_AFTER == True`, follow `docs/modules/kg-harness-prompts.md` (`STAGE = "raptor"`) for the newly embedded books (ensuring :27130 is stopped first before writing RAPTOR/ontology directly to SQLite).
 ```
