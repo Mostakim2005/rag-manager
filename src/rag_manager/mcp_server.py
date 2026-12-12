@@ -40,7 +40,7 @@ def create_mcp_server(service: RagService) -> MCPServer:
         name="rag_search",
         description=(
             "Search books/notes: mode hybrid | graph | associative (HippoRAG PPR) | "
-            "summary (RAPTOR), optionally scoped by cluster (academic | cognition | general | all) "
+            "summary (RAPTOR), scoped by cluster (academic | cognition | general | islamic | all) "
             "or domain, with FTS5 + vector RRF grounding and xref provenance."
         ),
     )
@@ -126,6 +126,8 @@ def create_mcp_server(service: RagService) -> MCPServer:
         max_image_pages: int = 0,
         profile: str | None = None,
         force: bool = False,
+        backfill_images: bool = False,
+        ocr_scanned: bool = False,
     ) -> dict[str, Any]:
         result = service.ingest_book(
             Path(file_path),
@@ -133,6 +135,8 @@ def create_mcp_server(service: RagService) -> MCPServer:
             max_image_pages=None if max_image_pages <= 0 else max_image_pages,
             profile=profile,
             force=force,
+            backfill_images=backfill_images,
+            ocr_scanned=ocr_scanned,
         )
         return {"ok": True, "result": result.to_dict()}
 
@@ -146,7 +150,7 @@ def create_mcp_server(service: RagService) -> MCPServer:
     @mcp.tool(
         name="rag_ingest_event",
         description=(
-            "Handle a live Pentagram artifact event (.md, .canvas, .mmd, .drawio, "
+            "Handle a live Pentagram artifact event (.md, .canvas, .mmd, .drawio, .svg, "
             ".gaussboard, .srt/.vtt, or audio/video) without clobbering canonical files."
         ),
     )
@@ -213,5 +217,69 @@ def create_mcp_server(service: RagService) -> MCPServer:
             fts_only=fts_only,
             dry_run=dry_run,
         )
+
+    @mcp.tool(
+        name="rag_islamic_lookup",
+        description=(
+            "Search offline Islamic reference datasets under E:\\Books\\Islam\\_datasets "
+            "(Kutub al-Sittah SQLite FTS5, Ibn Kathir EN/BN Tafsir, Hans Wehr/Lane/Arramooz "
+            "lexicons, Hisn al-Muslim, Seerah, and Fiqh/Politics packs) without DB vector bloat."
+        ),
+    )
+    def rag_islamic_lookup(
+        query: str,
+        scope: str = "all",
+        lang: str | None = None,
+        limit: int = 10,
+    ) -> dict[str, Any]:
+        from rag_manager.islamic.lookup import islamic_lookup
+
+        return islamic_lookup(query, scope=scope, lang=lang, limit=limit)
+
+    @mcp.tool(
+        name="rag_islamic_remote_search",
+        description=(
+            "Query live external Islamic APIs (Turath/Shamela classical library, HadeethEnc, "
+            "IslamHouse) without storing massive corpora locally."
+        ),
+    )
+    def rag_islamic_remote_search(
+        query: str,
+        source: str = "all",
+        lang: str = "en",
+        limit: int = 10,
+    ) -> dict[str, Any]:
+        from rag_manager.islamic.lookup import remote_islamic_search
+
+        return remote_islamic_search(query, source=source, lang=lang, limit=limit)
+
+    @mcp.tool(
+        name="rag_kiwix_search",
+        description=(
+            "Search local Kiwix .zim archives (Wikipedia STEM, Stack Exchange) on demand "
+            "without embedding into rag_manager.sqlite3."
+        ),
+    )
+    def rag_kiwix_search(
+        query: str,
+        archive_filter: str | None = None,
+        limit: int = 8,
+    ) -> dict[str, Any]:
+        from rag_manager.kiwix import search_zims
+
+        return search_zims(query, archive_filter=archive_filter, limit=limit)
+
+    @mcp.tool(
+        name="rag_kiwix_read",
+        description="Read a specific article from a local Kiwix .zim archive as clean text.",
+    )
+    def rag_kiwix_read(
+        archive_name: str,
+        entry_path: str,
+        max_chars: int = 12000,
+    ) -> dict[str, Any]:
+        from rag_manager.kiwix import read_zim_article
+
+        return read_zim_article(archive_name, entry_path, max_chars=max_chars)
 
     return mcp

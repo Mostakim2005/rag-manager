@@ -163,6 +163,7 @@ class IngestBookRequest(BaseModel):
     profile: str | None = None
     force: bool = False
     backfill_images: bool = False
+    ocr_scanned: bool = False
 
 
 class IngestEventRequest(BaseModel):
@@ -208,6 +209,7 @@ class EnqueueJobsRequest(BaseModel):
     max_image_pages: int = Field(default=0, ge=0)
     force: bool = False
     backfill_images: bool = False
+    ocr_scanned: bool = False
 
 
 class PowerPlanRequest(BaseModel):
@@ -502,6 +504,7 @@ def create_app(
                 max_image_pages=None if body.max_image_pages <= 0 else body.max_image_pages,
                 force=body.force,
                 backfill_images=body.backfill_images,
+                ocr_scanned=body.ocr_scanned,
             )
             return {"ok": True, "enqueued": jobs, **job_manager.status()}
         except FileNotFoundError as exc:
@@ -690,6 +693,7 @@ def create_app(
                 profile=body.profile,
                 force=body.force,
                 backfill_images=body.backfill_images,
+                ocr_scanned=body.ocr_scanned,
             )
             return {"ok": True, "result": result.to_dict()}
         except FileNotFoundError as exc:

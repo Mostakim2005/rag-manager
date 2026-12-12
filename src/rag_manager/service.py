@@ -23,6 +23,7 @@ from rag_manager.connectors.pentagram import (
     extract_frontmatter_edges,
     extract_gaussboard_artifact,
     extract_subtitle_artifact,
+    extract_svg_artifact,
 )
 from rag_manager.db import IndexStore
 from rag_manager.embedder import OllamaMultimodalClient, OllamaUnavailableError
@@ -57,7 +58,11 @@ class RagService:
         embedder: OllamaMultimodalClient | None = None,
     ) -> None:
         self.config = config or RagConfig.from_environment()
-        self.store = store or IndexStore(self.config.db_path)
+        self.store = store or IndexStore(
+            self.config.db_path,
+            vector_backend=self.config.vector_backend,
+            vector_ssd_threshold_chunks=self.config.vector_ssd_threshold_chunks,
+        )
         self.embedder = embedder or OllamaMultimodalClient(
             base_url=self.config.ollama_url,
             model=self.config.primary_embedding_model,
@@ -83,6 +88,7 @@ class RagService:
             "version": __version__,
             "ollama": ollama.to_dict(),
             "database": db_stats,
+            "vector_backend": self.store.vector_backend_status(),
             "llm": self.config.llm_status(),
             "books_root": str(self.config.books_root) if self.config.books_root else None,
             "obsidian_vault": (
@@ -425,6 +431,7 @@ class RagService:
         profile: str | None = None,
         force: bool = False,
         backfill_images: bool = False,
+        ocr_scanned: bool = False,
         progress_cb: Callable[[int, int, str], None] | None = None,
         pause_event: threading.Event | None = None,
         cancel_event: threading.Event | None = None,
@@ -443,6 +450,7 @@ class RagService:
                     profile=profile,
                     force=force,
                     backfill_images=backfill_images,
+                    ocr_scanned=ocr_scanned,
                     progress_cb=progress_cb,
                     pause_event=pause_event,
                     cancel_event=cancel_event,
@@ -462,6 +470,7 @@ class RagService:
                     image_delay_ms=self.embedder.image_delay_ms,
                     force=force,
                     backfill_images=backfill_images,
+                    ocr_scanned=ocr_scanned,
                     progress_cb=progress_cb,
                     pause_event=pause_event,
                     cancel_event=cancel_event,
@@ -500,6 +509,9 @@ class RagService:
             )
         if suffix == ".drawio":
             return extract_drawio_artifact(resolved, xref_override=xref_id)
+        if suffix == ".svg":
+            svg_source: SourceApp = "mermaid-manager" if source_app == "obsidian" else source_app
+            return extract_svg_artifact(resolved, source_app=svg_source, xref_override=xref_id)
         if suffix == ".gaussboard":
             return extract_gaussboard_artifact(resolved, xref_override=xref_id)
         if suffix in (".srt", ".vtt"):
@@ -563,6 +575,10 @@ class RagService:
                         payload.source_app,
                     )
                     linked_edges += 1
+        ConceptGraphExtractor(self.store).extract(
+            passes=[STRUCTURAL_PASS],
+            artifact_id=artifact_id,
+        )
         return {
             "ok": True,
             "status": "indexed",
@@ -642,7 +658,17 @@ class RagService:
             raise ValueError(f"Obsidian vault directory not found: {root}")
 
         skip_dirs = {".obsidian", ".trash", ".git", "node_modules", "__pycache__"}
-        supported = {".md", ".markdown", ".canvas", ".mmd", ".mermaid", ".drawio", ".srt", ".vtt"}
+        supported = {
+            ".md",
+            ".markdown",
+            ".canvas",
+            ".mmd",
+            ".mermaid",
+            ".drawio",
+            ".svg",
+            ".srt",
+            ".vtt",
+        }
         candidates: list[Path] = []
         for path in sorted(root.rglob("*")):
             if any(part in skip_dirs for part in path.parts):
@@ -658,7 +684,7 @@ class RagService:
         for item in candidates:
             src: SourceApp = (
                 "mermaid-manager"
-                if item.suffix.lower() in {".mmd", ".mermaid", ".drawio"}
+                if item.suffix.lower() in {".mmd", ".mermaid", ".drawio", ".svg"}
                 else "obsidian"
             )
             try:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -11,6 +12,7 @@ from typing import Any, Literal
 ThermalProfileName = Literal["cool", "balanced"]
 EffortLevel = Literal["none", "low", "medium", "high"]
 KgRouteName = Literal["cliproxy", "harness"]
+VectorBackendMode = Literal["ram", "ssd", "auto"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -118,6 +120,41 @@ def load_ecosystem_secrets(path: Path | None = None) -> dict[str, str]:
     return {}
 
 
+def find_liteparse_binary(registry: dict[str, Any] | None = None) -> Path | None:
+    """Locate LiteParse ``lit.exe`` via env, ecosystem-registry.json, or PATH."""
+    env_bin = os.environ.get("RAG_MANAGER_LITEPARSE_BIN", "").strip()
+    if env_bin:
+        cand = Path(env_bin)
+        if cand.is_file():
+            return cand
+
+    reg = registry if registry is not None else load_ecosystem_registry()
+    if isinstance(reg, dict):
+        toolchains = reg.get("toolchains", {})
+        if isinstance(toolchains, dict):
+            raw_lit = str(toolchains.get("liteparse") or "").strip()
+            if raw_lit and Path(raw_lit).is_file():
+                return Path(raw_lit)
+        py_pkgs = reg.get("pythonPackages", {})
+        if isinstance(py_pkgs, dict):
+            doc_pipe = py_pkgs.get("documentMediaPipeline", {})
+            if isinstance(doc_pipe, dict):
+                uv_tools = doc_pipe.get("uvTools", {})
+                if isinstance(uv_tools, dict):
+                    raw_uv = str(uv_tools.get("liteparse") or "").strip()
+                    if raw_uv and Path(raw_uv).is_file():
+                        return Path(raw_uv)
+
+    for cmd in ("lit", "lit.exe"):
+        found = shutil.which(cmd)
+        if found:
+            return Path(found)
+
+    exe_name = "lit.exe" if os.name == "nt" else "lit"
+    local_cand = Path.home() / ".local" / "bin" / exe_name
+    return local_cand if local_cand.is_file() else None
+
+
 @dataclass(slots=True)
 class RagConfig:
     """Resolved runtime configuration for RAG Manager."""
@@ -157,7 +194,16 @@ class RagConfig:
     reranker_model: str = "BAAI/bge-reranker-v2-m3"
     reranker_api_key: str = ""
     reranker_top_n: int = 40
+    vector_backend: VectorBackendMode = "auto"
+    vector_ssd_threshold_chunks: int = 50_000
     registry: dict[str, Any] = field(default_factory=dict)
+
+    def vector_status(self) -> dict[str, Any]:
+        """Describe Tier 2 RAM vs. SSD float16 mmap vector backend configuration."""
+        return {
+            "backend": self.vector_backend,
+            "ssd_threshold_chunks": self.vector_ssd_threshold_chunks,
+        }
 
     def llm_status(self) -> dict[str, Any]:
         """Describe the cloud LLM endpoint without ever exposing its API key."""
@@ -292,6 +338,19 @@ class RagConfig:
         except ValueError:
             reranker_top_n = 40
 
+        vec_backend_raw = os.environ.get("RAG_MANAGER_VECTOR_BACKEND", "auto").strip().lower()
+        vector_backend: VectorBackendMode = (
+            vec_backend_raw  # type: ignore[assignment]
+            if vec_backend_raw in ("ram", "ssd", "auto")
+            else "auto"
+        )
+        try:
+            vector_ssd_threshold = max(
+                1, int(os.environ.get("RAG_MANAGER_VECTOR_SSD_THRESHOLD", "50000"))
+            )
+        except ValueError:
+            vector_ssd_threshold = 50_000
+
         profile = get_thermal_profile(os.environ.get("RAG_MANAGER_THERMAL_PROFILE", "cool"))
         num_thread = max(
             1, int(os.environ.get("RAG_MANAGER_OLLAMA_NUM_THREAD", str(profile.num_thread)))
@@ -339,5 +398,7 @@ class RagConfig:
             reranker_model=reranker_model,
             reranker_api_key=reranker_api_key,
             reranker_top_n=reranker_top_n,
+            vector_backend=vector_backend,
+            vector_ssd_threshold_chunks=vector_ssd_threshold,
             registry=registry,
         )

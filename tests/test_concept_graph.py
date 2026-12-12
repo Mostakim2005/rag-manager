@@ -952,3 +952,70 @@ def test_epub_single_chapter_split_and_mojibake_guard(tmp_path: Path) -> None:
         assert res["errors"] and res["errors"][0]["error"] == "skipped_mojibake_text"
     finally:
         svc.close()
+
+
+def test_upsert_and_delete_preserve_summary_ontology_concepts(tmp_path: Path) -> None:
+    """Re-ingesting or deleting one artifact must never wipe Stage 4 concepts of other books."""
+    from rag_manager.db import ConceptEdgeRecord, ConceptRecord, ExtractionStateRecord
+    from rag_manager.graph import concept_id
+
+    store = IndexStore(tmp_path / "prune.sqlite3")
+    book_a, _ = _seed_artifact(store, ["Power systems protection and harmonics."])
+    store.upsert_summary_nodes(
+        [
+            SummaryNodeRecord(
+                summary_id="sum_a0",
+                artifact_id=book_a,
+                level=0,
+                parent_id=None,
+                title="Section 0",
+                summary_text="Harmonics affect power quality and require protection.",
+                embedding_blob=None,
+            )
+        ]
+    )
+    c1 = ConceptRecord(concept_id("Harmonics"), "Harmonics", "concept", "Integral multiples.")
+    c2 = ConceptRecord(concept_id("Power Quality"), "Power Quality", "theme", "Clean supply.")
+    e1 = ConceptEdgeRecord(c1.concept_id, c2.concept_id, "APPLIES_TO", 0.85, "sum_a0")
+    store.apply_graph_extraction([c1, c2], [e1], [], [])
+    store.record_summary_extraction_state(
+        [ExtractionStateRecord("sum_a0", "sha", "summary_ontology", model_name="m", effort="high")]
+    )
+
+    # Upserting and deleting a separate doc must leave Book A's summary-only concepts & edges intact
+    doc_payload = ArtifactPayload(
+        xref_id="doc_other",
+        source_app="obsidian",
+        source_uri="file:///tmp/other.md",
+        title="Other Note",
+        author="obsidian",
+        file_path=tmp_path / "other.md",
+        content_hash="h1",
+        chunks=[ChunkInput(chunk_index=0, modality="text", text_content="Unrelated doc.")],
+    )
+    store.upsert_artifact(doc_payload, [[0.1, 0.2, 0.3, 0.4]], "embeddinggemma-2:440m")
+    store.upsert_artifact(
+        ArtifactPayload(
+            xref_id=doc_payload.xref_id,
+            source_app=doc_payload.source_app,
+            source_uri=doc_payload.source_uri,
+            title=doc_payload.title,
+            author=doc_payload.author,
+            file_path=doc_payload.file_path,
+            content_hash="h2",
+            chunks=[ChunkInput(chunk_index=0, modality="text", text_content="Updated doc.")],
+        ),
+        [[0.2, 0.3, 0.4, 0.5]],
+        "embeddinggemma-2:440m",
+    )
+    assert store.delete_artifact_by_source(doc_payload.source_uri) is True
+
+    with store.connect(read_only=True) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM concepts").fetchone()[0] == 2
+        assert conn.execute("SELECT COUNT(*) FROM concept_edges").fetchone()[0] == 1
+
+    # Deleting Book A itself must clean up Book A's edges and summary-only concepts
+    assert store.delete_artifact_by_source("file:///tmp/test-book.pdf") is True
+    with store.connect(read_only=True) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM concept_edges").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM concepts").fetchone()[0] == 0

@@ -7,14 +7,15 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Literal
 
-ClusterName = Literal["academic", "cognition", "general"]
+ClusterName = Literal["academic", "cognition", "general", "islamic"]
 
-CLUSTER_NAMES: tuple[ClusterName, ...] = ("academic", "cognition", "general")
+CLUSTER_NAMES: tuple[ClusterName, ...] = ("academic", "cognition", "general", "islamic")
 
 CLUSTER_LABELS: dict[ClusterName, str] = {
     "academic": "Academic (STEM, Coding, English, Bio/Health)",
     "cognition": "Cognition & Growth (Thinking, Learning, Behaviour, Self)",
-    "general": "General & Society (Politics, Money, Business, Islam, World)",
+    "general": "General & Society (Politics, Money, Business, World)",
+    "islamic": "Islamic & Arabic (Quran, Tafsir, Hadith, Fiqh, Lexicons, Seerah)",
 }
 
 DOMAIN_TO_CLUSTER: dict[str, ClusterName] = {
@@ -38,13 +39,24 @@ DOMAIN_TO_CLUSTER: dict[str, ClusterName] = {
     "Politics": "general",
     "Money": "general",
     "Business": "general",
-    "Islam": "general",
     "General Knowledge": "general",
     "Metapedia": "general",
     "Bangla": "general",
     "Fiction": "general",
     "Miscellaneous": "general",
     "MoonReader": "general",
+    # 4. Islamic & Arabic Studies
+    "Islam": "islamic",
+    "Quran": "islamic",
+    "Tafsir": "islamic",
+    "Hadith": "islamic",
+    "Dua": "islamic",
+    "Fiqh": "islamic",
+    "Fatwa": "islamic",
+    "Seerah": "islamic",
+    "Islamic History": "islamic",
+    "Islamic Politics": "islamic",
+    "Arabic Lexicon": "islamic",
 }
 
 _DOMAIN_LOWER_MAP: dict[str, str] = {k.lower(): k for k in DOMAIN_TO_CLUSTER}
@@ -61,6 +73,12 @@ _CLUSTER_ALIASES: dict[str, ClusterName] = {
     "world": "general",
     "society": "general",
     "other": "general",
+    "islamic": "islamic",
+    "islam": "islamic",
+    "deen": "islamic",
+    "quran": "islamic",
+    "hadith": "islamic",
+    "fiqh": "islamic",
 }
 
 _VSI_ACADEMIC_RE = re.compile(
@@ -75,6 +93,18 @@ _VSI_ACADEMIC_RE = re.compile(
 _VSI_COGNITION_RE = re.compile(
     r"\b(?:thinking|logic|reasoning|philosophy|psychology|consciousness|memory|perception|"
     r"intelligence|learning|knowledge|epistemology|ethics|existentialism|stoicism|meaning)\b",
+    re.IGNORECASE,
+)
+
+_VSI_ISLAMIC_RE = re.compile(
+    r"\b(?:islam|islamic|quran|qur'an|muhammad|prophetic|shariah|sharia|hadith|sufism)\b",
+    re.IGNORECASE,
+)
+
+_PENTAGRAM_ISLAMIC_RE = re.compile(
+    r"\b(?:islam|islamic|quran|qur'an|tafsir|tafseer|hadith|sunnah|fiqh|fatwa|dua|duas|"
+    r"azkar|adhkar|seerah|sirah|aqeedah|aqidah|shariah|sharia|siyasa|arabic[\s\-_]*lexicon|"
+    r"hisn[\s\-_]*(?:al[\s\-_]*)?muslim)\b",
     re.IGNORECASE,
 )
 
@@ -144,6 +174,8 @@ def classify_book_cluster(
 
     if dom_canon == "A Very Short Introduction":
         haystack = f"{subfolder} {title}".strip()
+        if _VSI_ISLAMIC_RE.search(haystack):
+            return "islamic"
         if _VSI_ACADEMIC_RE.search(haystack):
             return "academic"
         if _VSI_COGNITION_RE.search(haystack):
@@ -156,6 +188,8 @@ def classify_book_cluster(
 
     # Keyword fallback for uncategorized / nested custom book paths
     haystack = f"{dom_clean} {subfolder} {title}".strip()
+    if _PENTAGRAM_ISLAMIC_RE.search(haystack):
+        return "islamic"
     if _PENTAGRAM_ACADEMIC_RE.search(haystack):
         return "academic"
     if _PENTAGRAM_COGNITION_RE.search(haystack):
@@ -198,6 +232,7 @@ def infer_artifact_classification(
     file_path: Path,
     source_app: str,
     title: str = "",
+    xref_id: str = "",
     books_root: Path | None = None,
     metadata: Mapping[str, Any] | None = None,
 ) -> tuple[str, str, ClusterName]:
@@ -214,6 +249,23 @@ def infer_artifact_classification(
         explicit_domain = str(fm_dict["domain"]).strip()
     if not explicit_cluster_raw and fm_dict.get("cluster"):
         explicit_cluster_raw = str(fm_dict["cluster"]).strip()
+
+    if xref_id.startswith("doc:"):
+        parts = xref_id.split(":", 2)
+        repo_slug = parts[1].strip() if len(parts) >= 2 and parts[1].strip() else "repo"
+        resolved_domain = (
+            explicit_domain
+            if explicit_domain and not explicit_domain.startswith("pentagram:")
+            else f"repo-docs:{repo_slug}"
+        )
+        resolved_sub = explicit_sub or repo_slug
+        resolved_cluster: ClusterName = "general"
+        if explicit_cluster_raw:
+            try:
+                resolved_cluster = normalize_cluster_name(explicit_cluster_raw)
+            except ValueError:
+                resolved_cluster = "general"
+        return resolved_domain, resolved_sub, resolved_cluster
 
     domain = explicit_domain
     subfolder = explicit_sub
@@ -239,6 +291,8 @@ def infer_artifact_classification(
     )
     hint = f"{domain} {subfolder} {tags_txt} {file_path} {title}".strip()
     resolved_domain = domain or f"pentagram:{source_app}"
+    if _PENTAGRAM_ISLAMIC_RE.search(hint):
+        return resolved_domain, subfolder, "islamic"
     if _PENTAGRAM_ACADEMIC_RE.search(hint):
         return resolved_domain, subfolder, "academic"
     if _PENTAGRAM_COGNITION_RE.search(hint):

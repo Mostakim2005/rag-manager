@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import io
+import json
 import posixpath
 import re
 import statistics
+import subprocess
+import tempfile
 import urllib.parse
 import xml.etree.ElementTree as ET
 import zipfile
@@ -20,6 +23,7 @@ import pypdfium2.raw as pdfium_c
 from bs4 import BeautifulSoup
 from PIL import Image
 
+from rag_manager.config import find_liteparse_binary
 from rag_manager.xref import ArtifactPayload, ChunkInput, make_book_xref_id, slugify
 
 RenderImageMode = Literal["auto", "all", "none"]
@@ -146,6 +150,74 @@ def _select_pdf_visual_pages(
     return high_signal + vector_diagrams + scanned
 
 
+def _run_liteparse_ocr(
+    path: Path,
+    *,
+    liteparse_bin: Path | None = None,
+    max_pages: int | None = None,
+) -> list[ChunkInput]:
+    """Run LiteParse (lit.exe) OCR on a scanned/no-text PDF and return text chunks."""
+    lit_bin = liteparse_bin or find_liteparse_binary()
+    if lit_bin is None:
+        raise RuntimeError("liteparse (lit.exe) not found in ecosystem-registry.json or PATH")
+    with tempfile.TemporaryDirectory(prefix="rag_lit_ocr_") as tmp_dir:
+        out_json = Path(tmp_dir) / "parsed.json"
+        cmd = [
+            str(lit_bin),
+            "parse",
+            str(path),
+            "--format",
+            "json",
+            "--quiet",
+            "--continue-on-page-error",
+            "-o",
+            str(out_json),
+        ]
+        if max_pages is not None and max_pages > 0:
+            cmd.extend(["--max-pages", str(max_pages)])
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        if proc.returncode != 0 or not out_json.is_file():
+            detail = (proc.stderr or proc.stdout or "").strip()
+            raise RuntimeError(f"liteparse failed (exit {proc.returncode}): {detail}")
+        parsed = json.loads(out_json.read_text(encoding="utf-8"))
+
+    pages = parsed.get("pages", []) if isinstance(parsed, dict) else []
+    if not isinstance(pages, list):
+        return []
+
+    def _page_sort_key(item: object) -> int:
+        if isinstance(item, dict):
+            raw = item.get("page")
+            if isinstance(raw, int):
+                return raw
+            if isinstance(raw, str) and raw.isdigit():
+                return int(raw)
+        return 0
+
+    ocr_chunks: list[ChunkInput] = []
+    chunk_idx = 0
+    for idx, page_obj in enumerate(sorted(pages, key=_page_sort_key), start=1):
+        if not isinstance(page_obj, dict):
+            continue
+        raw_page = page_obj.get("page")
+        page_num = int(raw_page) if isinstance(raw_page, int) and raw_page > 0 else idx
+        page_text = str(page_obj.get("text") or "").strip()
+        if not page_text:
+            continue
+        for piece in chunk_text(page_text):
+            ocr_chunks.append(
+                ChunkInput(
+                    chunk_index=chunk_idx,
+                    modality="text",
+                    text_content=piece,
+                    page_number=page_num,
+                    chapter=f"Page {page_num} (OCR)",
+                )
+            )
+            chunk_idx += 1
+    return ocr_chunks
+
+
 def extract_pdf_book(
     path: Path,
     *,
@@ -155,6 +227,8 @@ def extract_pdf_book(
     max_image_pages: int | None = None,
     max_pages: int | None = None,
     dpi_scale: float = 1.25,
+    ocr_scanned: bool = False,
+    liteparse_bin: Path | None = None,
 ) -> ArtifactPayload:
     """Extract page text chunks and false-positive-filtered PNG renders from a PDF book."""
     resolved = path.resolve()
@@ -222,6 +296,20 @@ def extract_pdf_book(
                     )
                 )
 
+        total_text_chars = sum(len(c.text_content) for c in chunks)
+        is_scanned_no_text = not chunks or (limit > 0 and (total_text_chars / limit) < 40.0)
+        ocr_used = False
+        if ocr_scanned and is_scanned_no_text:
+            ocr_chunks = _run_liteparse_ocr(
+                resolved,
+                liteparse_bin=liteparse_bin,
+                max_pages=max_pages,
+            )
+            if ocr_chunks:
+                chunks = ocr_chunks
+                chunk_idx = len(chunks)
+                ocr_used = True
+
         selected = _select_pdf_visual_pages(
             candidates,
             render_images=render_images,
@@ -271,6 +359,8 @@ def extract_pdf_book(
             "total_pages": total_pages,
             "processed_pages": limit,
             "render_images": render_images,
+            "ocr_used": ocr_used,
+            **({"ocr_engine": "liteparse"} if ocr_used else {}),
         },
     )
 
@@ -519,6 +609,8 @@ def extract_book(
     render_images: RenderImageMode = "auto",
     max_image_pages: int | None = None,
     max_pages: int | None = None,
+    ocr_scanned: bool = False,
+    liteparse_bin: Path | None = None,
 ) -> ArtifactPayload:
     """Dispatch PDF or EPUB extraction based on file extension."""
     suffix = path.suffix.lower()
@@ -530,6 +622,8 @@ def extract_book(
             render_images=render_images,
             max_image_pages=max_image_pages,
             max_pages=max_pages,
+            ocr_scanned=ocr_scanned,
+            liteparse_bin=liteparse_bin,
         )
     if suffix == ".epub":
         return extract_epub_book(

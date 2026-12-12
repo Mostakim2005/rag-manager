@@ -65,7 +65,10 @@ Keep `float32` vector BLOBs inside single-file SQLite WAL and accelerate cosine 
 * **Decision Maker:** Human (Bravo 1)
 * **Original User Intention:** Avoid adding a second vector database daemon or migration complexity while keeping query latency instant across thousands of book and note chunks.
 * **Code Anchors (Grep Targets):**
+  * `src/rag_manager/config.py :: RagConfig`
   * `src/rag_manager/db.py :: _get_or_load_vector_matrix`
+  * `src/rag_manager/db.py :: IndexStore._ensure_ssd_slab`
+  * `src/rag_manager/db.py :: IndexStore._stream_mmap_cosine`
   * `src/rag_manager/db.py :: invalidate_vector_cache`
 
 ### Zero Build FastAPI Web UI For Future Electron
@@ -114,7 +117,7 @@ Centralize a LightRAG + Learning-Ontology + HippoRAG (Personalized PageRank) + o
        * **Cross-Encoder Reranker + Contextual Retrieval:** Rerank top-40 hybrid (`FTS5` + vector RRF) candidates using a lightweight cross-encoder (e.g., BGE-Reranker / Qwen3-Reranker) at **zero indexing token cost**.
        * **Summary-First Graph (LazyGraphRAG / HippoRAG 2 style):** Run **RAPTOR chapter summaries first** using a cheap ~30–35 IQ model (`summary_nodes`), then run **Learning-Ontology + LightRAG entity extraction & deduplication** (`PREREQUISITE_OF`, `DERIVED_FROM`, `ANALOGY_OF`, `CONTRASTS_WITH`, `SPECIAL_CASE_OF`, `APPLIES_TO`) on top of those ~1,500–2,000 chapter summaries using a stronger ~55–65+ IQ model (25×–40× lower token cost and far less front-matter noise than per-chunk extraction).
        * **HippoRAG Associative Recall:** Zero-LLM `NetworkX` Personalized PageRank over the resulting deduplicated graph at query time. Every stage is cached per content hash for pause/resume and verification checkpoints.
-* **Implementation Status:** Agent Tier 1 + Tier 3 landed in `src/rag_manager/graph.py` (`concepts`, `concept_edges`, `concept_mentions`, `summary_nodes`, Learning-Ontology relations, NetworkX PPR, resumable RAPTOR, plus Stage 4 `extract_summary_ontology` with strict `LEARNING_RELATIONS` filtering and per-stage `RAG_MANAGER_RAPTOR_MODEL` / `RAG_MANAGER_ONTOLOGY_MODEL` routing); Stage 2 pluggable `Reranker` (`LexicalContextualReranker` + `HttpCrossEncoderReranker`) landed in `src/rag_manager/reranker.py` & `src/rag_manager/service.py :: search`; reusable Direct-Harness prompts saved in `docs/modules/kg-harness-prompts.md`; DeepTutor stays pointer-only via sibling repo DeepTutor (`@deeptutor/docs/modules/implementation-plan.md`). Tier 2 (RAM/SSD switchable vectors) remains deferred in [implementation-plan.md](modules/implementation-plan.md). No local Ollama LLM is ever used for extraction/summarization.
+* **Implementation Status:** Agent Tier 1 + Tier 3 landed in `src/rag_manager/graph.py` (`concepts`, `concept_edges`, `concept_mentions`, `summary_nodes`, Learning-Ontology relations, NetworkX PPR, resumable RAPTOR, plus Stage 4 `extract_summary_ontology` with strict `LEARNING_RELATIONS` filtering and per-stage `RAG_MANAGER_RAPTOR_MODEL` / `RAG_MANAGER_ONTOLOGY_MODEL` routing); Tier 2 switchable RAM/SSD `float16` mmap vectors (`RAG_MANAGER_VECTOR_BACKEND=ram|ssd|auto`, `RAG_MANAGER_VECTOR_SSD_THRESHOLD`) landed in `src/rag_manager/config.py :: RagConfig` and `src/rag_manager/db.py :: IndexStore._ensure_ssd_slab`; Stage 2 pluggable `Reranker` (`LexicalContextualReranker` + `HttpCrossEncoderReranker`) landed in `src/rag_manager/reranker.py` & `src/rag_manager/service.py :: search`; reusable Direct-Harness prompts saved in `docs/modules/kg-harness-prompts.md`; DeepTutor stays pointer-only via `src/rag_manager/xref.py :: parse_deeptutor_uri` and sibling repo DeepTutor (`@deeptutor/docs/modules/implementation-plan.md`). No local Ollama LLM is ever used for extraction/summarization.
 
 ### Three Cluster Logical Isolation Over Physical Split
 Isolate `academic`, `cognition`, and `general` topic groupings logically via indexed `artifacts.cluster` + `domain` columns and pre-search masks inside the single SQLite WAL DB instead of splitting into separate tables or databases.
@@ -139,7 +142,20 @@ Isolate `academic`, `cognition`, and `general` topic groupings logically via ind
   3. **Deferred Image Backfill:** Run `ingest_book_file(..., render_images="auto", backfill_images=True)` later on selected visual/diagram-heavy books; `store.get_cached_chunk_vectors(...)` reuses 100% of existing text embeddings and embeds only the newly rendered `page_image` chunks.
 * **Protected Code Anchors:**
   * `src/rag_manager/ingest/pipeline.py :: ingest_book_file`
-  * `src/rag_manager/connectors/books.py :: extract_pdf_book`
+  * `src/rag_manager/connectors/books.py :: extract_pdf_book`, `:: _run_liteparse_ocr`
+  * `src/rag_manager/config.py :: find_liteparse_binary`
+  * `src/rag_manager/cli.py :: ingest_book`
+
+### Four Cluster Isolation And Islamic Hybrid Dual Store
+Added `islamic` as a dedicated 4th cluster alongside `academic`, `cognition`, and `general`, paired with a strict Dual-Store boundary (`E:\Books\Islam\_datasets\` for download-only SQLite FTS5/lexicons/JSON and external-model DBs; `rag_manager.sqlite3` strictly for `embeddinggemma-2:440m` embeddings of curated Quran, key Tafsir, and core Hadith).
+* **Decision Maker:** Human
+* **Original User Intention:** Isolate Quran, Tafsir, Hadith, Fiqh, and Arabic lexicons cleanly from `general` (`Politics`, `Money`, `Fiction`), cap local CPU vector embedding strictly to core texts (never full Kutub al-Sittah or Shamela), and never mix incompatible cloud/OpenAI embeddings into `rag_manager.sqlite3`.
+* **Code Anchors:**
+  * `src/rag_manager/clusters.py :: CLUSTER_NAMES`, `:: DOMAIN_TO_CLUSTER`
+  * `src/rag_manager/islamic/catalog.py :: CORE_HADITH_ALLOWED_FILES`, `:: build_external_mcp_bundle`
+  * `src/rag_manager/islamic/downloader.py :: download_islamic_packs`
+  * `src/rag_manager/islamic/importer.py :: ingest_curated_islamic`
+  * `src/rag_manager/islamic/lookup.py :: islamic_lookup`
 
 ---
 
@@ -184,3 +200,11 @@ Spread Ollama across 6 threads (`OLLAMA_NUM_THREAD=6`, leaving 50% headroom on 1
 * **Protected Code Anchors:**
   * `src/rag_manager/embedder.py :: OllamaMultimodalClient`
   * `src/rag_manager/config.py :: THERMAL_PROFILES`
+
+### Concept Pruning Must Preserve Summary-Only Edges
+Never prune `concepts` based solely on `concept_mentions`: Stage 4 (`extract_summary_ontology`) creates summary-only concepts linked via `concept_edges` (`source_chunk_id = summary_id`) without `concept_mentions` rows.
+* **Strict Rule:** Always delete `concept_edges` belonging to the replaced/deleted `artifact_id` (`chunks` + `summary_nodes`) before deleting those rows, and only prune `concepts` with **neither** `concept_mentions` **nor** surviving `concept_edges`.
+* **Why This Trap Exists (Plain English):** Pruning concepts missing from `concept_mentions` alone cascade-deletes all Stage 4 summary-only concepts and edges of unrelated books whenever any doc or note is re-ingested.
+* **Protected Code Anchors:**
+  * `src/rag_manager/db.py :: IndexStore._delete_artifact_concept_edges`
+  * `src/rag_manager/db.py :: IndexStore._prune_orphan_concepts`

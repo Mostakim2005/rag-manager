@@ -108,6 +108,7 @@ def test_cluster_classification_and_parsing(tmp_path: Path) -> None:
     assert classify_book_cluster(domain="Improving Myself", title="Atomic Habits") == "cognition"
     assert classify_book_cluster(domain="Politics", title="Geopolitics") == "general"
     assert classify_book_cluster(domain="Money", title="Personal Finance") == "general"
+    assert classify_book_cluster(domain="Islam", title="Seerah") == "islamic"
 
     # A Very Short Introduction routes per subject
     assert (
@@ -475,3 +476,68 @@ def test_select_books_explicit_domain_and_forex_filter(
     q_cog = cat.query(cluster="cognition")
     assert q_cog["total_matched"] == 1
     assert q_cog["books"][0]["cluster"] == "cognition"
+
+
+def test_repo_doc_isolation_backfill_and_ingest_event_stage1(tmp_path: Path) -> None:
+    doc_file = tmp_path / "PRODUCT.md"
+    doc_file.write_text(
+        "# Product Intent\n\n## Deterministic Verifier\nConnects `EE STEM Lab` and `SymPy`.\n",
+        encoding="utf-8",
+    )
+    cfg = RagConfig(
+        project_root=tmp_path,
+        db_path=tmp_path / "docs.sqlite3",
+        cache_dir=tmp_path / "cache",
+        books_root=tmp_path / "Books",
+        obsidian_vault_path=tmp_path / "Nihon",
+    )
+    embedder = OllamaMultimodalClient(
+        delay_ms=0,
+        image_delay_ms=0,
+        client=httpx.Client(base_url="http://127.0.0.1:11434", transport=_fake_transport()),
+    )
+    svc = RagService(cfg, store=IndexStore(cfg.db_path), embedder=embedder)
+    try:
+        res = svc.ingest_event(
+            source_app="obsidian",
+            file_path=doc_file,
+            xref_id="doc:ee-stem-lab:docs/PRODUCT.md",
+            fts_only=True,
+        )
+        assert res["status"] == "indexed"
+
+        # Verify repo-docs domain isolation and Stage 1 structural concept extraction
+        with svc.store.connect(read_only=True) as conn:
+            row = conn.execute(
+                "SELECT domain, subfolder, cluster FROM artifacts WHERE xref_id = ?",
+                ("doc:ee-stem-lab:docs/PRODUCT.md",),
+            ).fetchone()
+            assert row is not None
+            assert row["domain"] == "repo-docs:ee-stem-lab"
+            assert row["subfolder"] == "ee-stem-lab"
+            assert row["cluster"] == "general"
+
+        # Simulate legacy pentagram:obsidian tag in metadata_json and ensure backfill fixes it
+        with svc.store.connect(read_only=False) as conn:
+            conn.execute(
+                "UPDATE artifacts SET domain='pentagram:obsidian', "
+                'metadata_json=\'{"domain":"pentagram:obsidian"}\' '
+                "WHERE xref_id='doc:ee-stem-lab:docs/PRODUCT.md'"
+            )
+            conn.commit()
+
+        bf = svc.store.backfill_artifact_clusters(books_root=cfg.books_root)
+        assert bf["updated"] == 1
+        with svc.store.connect(read_only=True) as conn:
+            fixed = conn.execute(
+                "SELECT domain, cluster FROM artifacts WHERE xref_id = ?",
+                ("doc:ee-stem-lab:docs/PRODUCT.md",),
+            ).fetchone()
+            assert fixed["domain"] == "repo-docs:ee-stem-lab"
+            assert fixed["cluster"] == "general"
+
+        gstats = svc.graph_stats()["graph"]
+        assert gstats["concepts"] >= 1
+        assert gstats["extracted_chunks"] >= 1
+    finally:
+        svc.close()

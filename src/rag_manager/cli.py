@@ -35,6 +35,18 @@ app = typer.Typer(
 )
 graph_app = typer.Typer(name="graph", help="LightRAG-style concept graph operations.")
 app.add_typer(graph_app, name="graph")
+islamic_app = typer.Typer(
+    name="islamic",
+    help=(
+        "Curated Islamic dataset downloader, importer, offline FTS5/lexicon lookup, and MCP bundle."
+    ),
+)
+app.add_typer(islamic_app, name="islamic")
+kiwix_app = typer.Typer(
+    name="kiwix",
+    help="On-demand Kiwix .zim STEM/reference lookup and downloader (zero vector bloat).",
+)
+app.add_typer(kiwix_app, name="kiwix")
 
 
 def _emit(payload: dict[str, Any], *, as_json: bool) -> None:
@@ -56,7 +68,11 @@ def _build_service(db_path: Path | None, config: RagConfig | None = None) -> Rag
     resolved_db = db_path or cfg.db_path
     return RagService(
         cfg,
-        store=IndexStore(resolved_db),
+        store=IndexStore(
+            resolved_db,
+            vector_backend=cfg.vector_backend,
+            vector_ssd_threshold_chunks=cfg.vector_ssd_threshold_chunks,
+        ),
         embedder=OllamaMultimodalClient(
             base_url=cfg.ollama_url,
             model=cfg.primary_embedding_model,
@@ -76,6 +92,8 @@ def _try_forward_ingest_to_running_server(
     max_pages: int | None,
     profile: str | None,
     force: bool,
+    backfill_images: bool = False,
+    ocr_scanned: bool = False,
 ) -> dict[str, Any] | None:
     """Forward writes to :27130 when online so SQLite keeps one writer (Trap 2)."""
     token = load_ecosystem_secrets().get("ragManager", "")
@@ -91,6 +109,8 @@ def _try_forward_ingest_to_running_server(
             "render_images": render_images,
             "max_image_pages": max_image_pages,
             "force": force,
+            "backfill_images": backfill_images,
+            "ocr_scanned": ocr_scanned,
         }
         if max_pages is not None:
             payload["max_pages"] = max_pages
@@ -162,6 +182,20 @@ def ingest_book(
     force: Annotated[
         bool, typer.Option("--force", help="Re-index even if SHA-256 matches.")
     ] = False,
+    backfill_images: Annotated[
+        bool,
+        typer.Option(
+            "--backfill-images",
+            help="Reuse cached text vectors and embed only new page_image chunks.",
+        ),
+    ] = False,
+    ocr_scanned: Annotated[
+        bool,
+        typer.Option(
+            "--ocr-scanned",
+            help="Opt-in LiteParse (lit.exe) OCR pass for scanned/no-text PDFs.",
+        ),
+    ] = False,
     json_output: Annotated[bool, typer.Option("--json", help="Emit single-line JSON.")] = False,
     db_path: Annotated[Path | None, typer.Option("--db", help="Override SQLite DB path.")] = None,
 ) -> None:
@@ -178,6 +212,8 @@ def ingest_book(
             max_pages=max_pages,
             profile=profile,
             force=force,
+            backfill_images=backfill_images,
+            ocr_scanned=ocr_scanned,
         )
         if forwarded is not None:
             sys.stderr.write("[ingest] forwarded via running server :27130\n")
@@ -206,6 +242,8 @@ def ingest_book(
             max_pages=max_pages,
             profile=profile,
             force=force,
+            backfill_images=backfill_images,
+            ocr_scanned=ocr_scanned,
             progress_cb=_log_progress,
         )
         _emit({"ok": True, "result": result.to_dict()}, as_json=json_output)
@@ -232,7 +270,10 @@ def search(
         str | None,
         typer.Option(
             "--cluster",
-            help="Filter by topic cluster: academic, cognition, general, comma-list, or all.",
+            help=(
+                "Filter by topic cluster: academic, cognition, general, islamic, "
+                "comma-list, or all."
+            ),
         ),
     ] = None,
     domain: Annotated[
@@ -438,7 +479,7 @@ def ingest_event(
     json_output: Annotated[bool, typer.Option("--json", help="Emit single-line JSON.")] = False,
     db_path: Annotated[Path | None, typer.Option("--db", help="Override SQLite DB path.")] = None,
 ) -> None:
-    """Ingest a Pentagram artifact (.md, .canvas, .mmd, .drawio, .gaussboard, .srt/.vtt)."""
+    """Ingest a Pentagram artifact (.md, .canvas, .mmd, .drawio, .svg, .gaussboard, .srt/.vtt)."""
     svc = _build_service(db_path)
     try:
         res = svc.ingest_event(
@@ -709,15 +750,6 @@ def graph_stats(
         svc.close()
 
 
-def main() -> None:
-    """Console script entry point."""
-    app()
-
-
-if __name__ == "__main__":
-    main()
-
-
 @app.command("kg-status")
 def kg_status(
     json_output: Annotated[bool, typer.Option("--json", help="Emit single-line JSON.")] = False,
@@ -848,3 +880,312 @@ def kg_wizard(
             typer.echo(json.dumps(sample4, indent=2, ensure_ascii=False))
     finally:
         svc.close()
+
+
+@islamic_app.command("packs")
+def islamic_packs(
+    json_output: Annotated[bool, typer.Option("--json", help="Emit JSON output.")] = False,
+) -> None:
+    """List curated and download-only Islamic dataset packs."""
+    from rag_manager.islamic.catalog import describe_islamic_packs
+
+    _emit({"ok": True, "packs": describe_islamic_packs()}, as_json=json_output)
+
+
+@islamic_app.command("download")
+def islamic_download(
+    packs: Annotated[
+        str | None,
+        typer.Option(
+            "--packs",
+            help=(
+                "Comma-separated packs (quran, tafsir, hadith_core, hadith_full, "
+                "lexicons, dua_seerah, starter_packs)."
+            ),
+        ),
+    ] = None,
+    languages: Annotated[
+        str,
+        typer.Option("--languages", help="Comma-separated languages (ar,en,bn)."),
+    ] = "ar,en,bn",
+    dest_root: Annotated[
+        Path | None,
+        typer.Option("--dest", help=r"Datasets directory (default: E:\Books\Islam\_datasets)."),
+    ] = None,
+    tafsir_editions: Annotated[
+        str | None,
+        typer.Option("--tafsir-editions", help="Optional comma-separated tafsir slugs."),
+    ] = None,
+    turath_ids: Annotated[
+        str | None,
+        typer.Option("--turath-ids", help="Optional comma-separated Turath book IDs."),
+    ] = None,
+    force: Annotated[bool, typer.Option("--force", help="Re-download existing files.")] = False,
+    json_output: Annotated[bool, typer.Option("--json", help="Emit JSON output.")] = False,
+) -> None:
+    """Download selected Islamic datasets into a separate datasets directory."""
+    from rag_manager.islamic.downloader import download_islamic_packs
+
+    pack_list = [p.strip() for p in packs.split(",") if p.strip()] if packs else None
+    lang_list = [lg.strip() for lg in languages.split(",") if lg.strip()] or ["ar", "en", "bn"]
+    ed_list = (
+        [e.strip() for e in tafsir_editions.split(",") if e.strip()] if tafsir_editions else None
+    )
+    t_ids: list[int] = []
+    if turath_ids:
+        for raw_id in turath_ids.split(","):
+            if raw_id.strip().isdigit():
+                t_ids.append(int(raw_id.strip()))
+
+    def _diag(msg: str) -> None:
+        sys.stderr.write(f"[islamic-download] {msg}\n")
+
+    try:
+        res = download_islamic_packs(
+            dest_root=dest_root,
+            packs=pack_list,
+            languages=lang_list,
+            tafsir_editions=ed_list,
+            turath_book_ids=t_ids,
+            force=force,
+            progress_cb=None if json_output else _diag,
+        )
+    except ValueError as exc:
+        _emit({"ok": False, "error": str(exc)}, as_json=json_output)
+        raise typer.Exit(code=EXIT_INVALID_INPUT) from exc
+    _emit({"ok": True, **res}, as_json=json_output)
+
+
+@islamic_app.command("ingest")
+def islamic_ingest(
+    include: Annotated[
+        str,
+        typer.Option(
+            "--include",
+            help="Comma-separated curated scopes ONLY: quran,tafsir,hadith_core.",
+        ),
+    ] = "quran,tafsir,hadith_core",
+    dest_root: Annotated[
+        Path | None,
+        typer.Option("--dest", help=r"Datasets directory (default: E:\Books\Islam\_datasets)."),
+    ] = None,
+    tafsir_editions: Annotated[
+        str | None,
+        typer.Option("--tafsir-editions", help="Optional comma-separated tafsir folder slugs."),
+    ] = None,
+    ayahs_per_chunk: Annotated[
+        int,
+        typer.Option("--ayahs-per-chunk", min=1, max=20, help="Quran ayahs grouped per chunk."),
+    ] = 5,
+    profile: Annotated[
+        str, typer.Option("--profile", help="Thermal profile: cool or balanced.")
+    ] = "cool",
+    force: Annotated[bool, typer.Option("--force", help="Re-embed unchanged datasets.")] = False,
+    db_path: Annotated[Path | None, typer.Option("--db", help="Override SQLite DB path.")] = None,
+    json_output: Annotated[bool, typer.Option("--json", help="Emit JSON output.")] = False,
+) -> None:
+    """Embed ONLY curated Quran, key Tafsir, and core Hadith into cluster='islamic'."""
+    from rag_manager.islamic.importer import ingest_curated_islamic
+
+    svc = _build_service(db_path)
+    try:
+        inc_tuple = tuple(p.strip() for p in include.split(",") if p.strip())
+        ed_list = (
+            [e.strip() for e in tafsir_editions.split(",") if e.strip()]
+            if tafsir_editions
+            else None
+        )
+
+        def _ingest_prog(done: int, total: int, label: str) -> None:
+            pct = int(100 * done / total) if total else 0
+            sys.stderr.write(f"[islamic-ingest] {done}/{total} ({pct}%) | {label}\n")
+            sys.stderr.flush()
+
+        res = ingest_curated_islamic(
+            store=svc.store,
+            embedder=svc.embedder,
+            datasets_root=dest_root,
+            include=inc_tuple,
+            tafsir_editions=ed_list,
+            ayahs_per_chunk=ayahs_per_chunk,
+            profile=profile,
+            force=force,
+            progress_cb=_ingest_prog,
+        )
+    except ValueError as exc:
+        _emit({"ok": False, "error": str(exc)}, as_json=json_output)
+        raise typer.Exit(code=EXIT_INVALID_INPUT) from exc
+    except OllamaUnavailableError as exc:
+        _emit({"ok": False, "error": str(exc)}, as_json=json_output)
+        raise typer.Exit(code=EXIT_DEPENDENCY_OFFLINE) from exc
+    finally:
+        svc.close()
+    _emit(res, as_json=json_output)
+
+
+@islamic_app.command("lookup")
+def islamic_lookup_cmd(
+    query: Annotated[str, typer.Argument(help="Search text, Arabic root, or topic.")],
+    scope: Annotated[
+        str,
+        typer.Option("--scope", help="Scope: all, hadith, tafsir, lexicon, dua, seerah, starter."),
+    ] = "all",
+    lang: Annotated[
+        str | None, typer.Option("--lang", help="Optional language filter: ar, en, bn.")
+    ] = None,
+    limit: Annotated[int, typer.Option("--limit", min=1, max=50)] = 10,
+    dest_root: Annotated[
+        Path | None,
+        typer.Option("--dest", help=r"Datasets directory (default: E:\Books\Islam\_datasets)."),
+    ] = None,
+    json_output: Annotated[bool, typer.Option("--json", help="Emit JSON output.")] = False,
+) -> None:
+    """Query download-only Islamic SQLite FTS5 & JSON packs without touching rag_manager.sqlite3."""
+    from rag_manager.islamic.lookup import islamic_lookup
+
+    try:
+        res = islamic_lookup(query, scope=scope, lang=lang, limit=limit, datasets_root=dest_root)
+    except ValueError as exc:
+        _emit({"ok": False, "error": str(exc)}, as_json=json_output)
+        raise typer.Exit(code=EXIT_INVALID_INPUT) from exc
+    _emit({"ok": True, **res}, as_json=json_output)
+
+
+@islamic_app.command("mcp-config")
+def islamic_mcp_config(
+    output: Annotated[
+        Path | None,
+        typer.Option("--output", help="Optional file path to write UTF-8 no-BOM MCP JSON config."),
+    ] = None,
+    json_output: Annotated[bool, typer.Option("--json", help="Emit JSON output.")] = False,
+) -> None:
+    """Emit ready-to-wire Zero-Build Islamic MCP Bundle configuration."""
+    from rag_manager.islamic.catalog import build_external_mcp_bundle
+
+    secrets = load_ecosystem_secrets()
+    token = secrets.get("ragManager") or "<RAG_MANAGER_BEARER_TOKEN>"
+    bundle = build_external_mcp_bundle(rag_manager_token=token)
+    if output is not None:
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_text(json.dumps(bundle, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    _emit(bundle, as_json=json_output)
+
+
+@islamic_app.command("remote-search")
+def islamic_remote_search_cmd(
+    query: Annotated[str, typer.Argument(help="Query for Turath/Shamela, HadeethEnc, IslamHouse.")],
+    source: Annotated[
+        str,
+        typer.Option("--source", help="Remote source: all, turath, hadeethenc, islamhouse."),
+    ] = "all",
+    lang: Annotated[
+        str, typer.Option("--lang", help="Language code for HadeethEnc/IslamHouse: ar, en, bn.")
+    ] = "en",
+    limit: Annotated[int, typer.Option("--limit", min=1, max=30)] = 10,
+    json_output: Annotated[bool, typer.Option("--json", help="Emit JSON output.")] = False,
+) -> None:
+    """Search live Turath, HadeethEnc, and IslamHouse APIs without local DB storage."""
+    from rag_manager.islamic.lookup import remote_islamic_search
+
+    try:
+        res = remote_islamic_search(query, source=source, lang=lang, limit=limit)
+    except ValueError as exc:
+        _emit({"ok": False, "error": str(exc)}, as_json=json_output)
+        raise typer.Exit(code=EXIT_INVALID_INPUT) from exc
+    _emit({"ok": True, **res}, as_json=json_output)
+
+
+@kiwix_app.command("packs")
+def kiwix_packs(
+    json_output: Annotated[bool, typer.Option("--json", help="Emit JSON output.")] = False,
+) -> None:
+    """List curated STEM Kiwix .zim packs."""
+    from rag_manager.kiwix import KIWIX_PACKS
+
+    _emit({"ok": True, "packs": KIWIX_PACKS}, as_json=json_output)
+
+
+@kiwix_app.command("list")
+def kiwix_list(
+    kiwix_dir: Annotated[Path | None, typer.Option("--dir", help="Kiwix .zim folder.")] = None,
+    json_output: Annotated[bool, typer.Option("--json", help="Emit JSON output.")] = False,
+) -> None:
+    """List local .zim archives."""
+    from rag_manager.kiwix import list_local_zims, resolve_kiwix_dir
+
+    archives = list_local_zims(kiwix_dir=kiwix_dir)
+    _emit(
+        {
+            "ok": True,
+            "kiwix_dir": str(resolve_kiwix_dir(kiwix_dir)),
+            "count": len(archives),
+            "archives": archives,
+        },
+        as_json=json_output,
+    )
+
+
+@kiwix_app.command("download")
+def kiwix_download(
+    pack_id: Annotated[str, typer.Argument(help="Pack ID (see `rag-manager kiwix packs`).")],
+    kiwix_dir: Annotated[Path | None, typer.Option("--dir", help="Kiwix .zim folder.")] = None,
+    json_output: Annotated[bool, typer.Option("--json", help="Emit JSON output.")] = False,
+) -> None:
+    """Download a curated STEM Kiwix .zim archive atomically."""
+    from rag_manager.kiwix import download_kiwix_pack
+
+    try:
+        res = download_kiwix_pack(pack_id, kiwix_dir=kiwix_dir)
+    except (ValueError, RuntimeError) as exc:
+        _emit({"ok": False, "error": str(exc)}, as_json=json_output)
+        raise typer.Exit(code=EXIT_INVALID_INPUT) from exc
+    _emit({"ok": True, **res}, as_json=json_output)
+
+
+@kiwix_app.command("search")
+def kiwix_search_cmd(
+    query: Annotated[str, typer.Argument(help="Search query across local .zim archives.")],
+    archive: Annotated[
+        str | None, typer.Option("--archive", help="Filename substring filter.")
+    ] = None,
+    limit: Annotated[int, typer.Option("--limit", min=1, max=30)] = 8,
+    kiwix_dir: Annotated[Path | None, typer.Option("--dir", help="Kiwix .zim folder.")] = None,
+    json_output: Annotated[bool, typer.Option("--json", help="Emit JSON output.")] = False,
+) -> None:
+    """Search local Kiwix .zim archives on demand."""
+    from rag_manager.kiwix import search_zims
+
+    try:
+        res = search_zims(query, archive_filter=archive, limit=limit, kiwix_dir=kiwix_dir)
+    except ValueError as exc:
+        _emit({"ok": False, "error": str(exc)}, as_json=json_output)
+        raise typer.Exit(code=EXIT_INVALID_INPUT) from exc
+    _emit({"ok": True, **res}, as_json=json_output)
+
+
+@kiwix_app.command("read")
+def kiwix_read_cmd(
+    archive_name: Annotated[str, typer.Argument(help="Bare .zim filename.")],
+    entry_path: Annotated[str, typer.Argument(help="Article path inside the .zim archive.")],
+    max_chars: Annotated[int, typer.Option("--max-chars", min=200, max=100000)] = 12000,
+    kiwix_dir: Annotated[Path | None, typer.Option("--dir", help="Kiwix .zim folder.")] = None,
+    json_output: Annotated[bool, typer.Option("--json", help="Emit JSON output.")] = False,
+) -> None:
+    """Read an article from a local Kiwix .zim archive as clean text."""
+    from rag_manager.kiwix import read_zim_article
+
+    try:
+        res = read_zim_article(archive_name, entry_path, max_chars=max_chars, kiwix_dir=kiwix_dir)
+    except (ValueError, FileNotFoundError) as exc:
+        _emit({"ok": False, "error": str(exc)}, as_json=json_output)
+        raise typer.Exit(code=EXIT_INVALID_INPUT) from exc
+    _emit({"ok": True, **res}, as_json=json_output)
+
+
+def main() -> None:
+    """Console script entry point."""
+    app()
+
+
+if __name__ == "__main__":
+    main()

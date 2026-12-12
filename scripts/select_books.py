@@ -291,6 +291,7 @@ def select_candidates(
     allow_question_banks: bool = False,
     allow_noisy_subfolders: bool = False,
     dedup_epub: bool = True,
+    include_scanned: bool = False,
     books_root: Path | None = None,
 ) -> dict[str, Any]:
     """Scan E:\\Books catalog, apply selection & quality gates, and return shortlist."""
@@ -464,7 +465,8 @@ def select_candidates(
             min_pages=min_pages,
             max_pages=effective_max_pages,
         )
-        if not ok:
+        is_scanned_candidate = reason == "no_text_layer" or reason.startswith("low_text_density:")
+        if not ok and not (include_scanned and cand["format"] == "PDF" and is_scanned_candidate):
             rejections[reason] += 1
             if len(rejected_samples) < 25:
                 rejected_samples.append(
@@ -485,6 +487,8 @@ def select_candidates(
                 "format": cand["format"],
                 "size_mb": cand["size_mb"],
                 "file_path": cand["file_path"],
+                "ocr_recommended": not ok,
+                **({"probe_reason": reason} if not ok else {}),
                 **meta,
             }
         )
@@ -549,6 +553,11 @@ def main() -> int:
     parser.add_argument("--allow-noisy-subfolders", action="store_true")
     parser.add_argument("--no-dedup-epub", action="store_true")
     parser.add_argument(
+        "--include-scanned",
+        action="store_true",
+        help="Include scanned/no-text PDFs flagged ocr_recommended=true for --ocr-scanned runs.",
+    )
+    parser.add_argument(
         "--out", default="", help="Write JSON manifest (e.g. data/book_batch.json)."
     )
     parser.add_argument("--json", action="store_true", dest="as_json")
@@ -567,6 +576,7 @@ def main() -> int:
         allow_question_banks=args.allow_question_banks,
         allow_noisy_subfolders=args.allow_noisy_subfolders,
         dedup_epub=not args.no_dedup_epub,
+        include_scanned=args.include_scanned,
     )
 
     if args.out:

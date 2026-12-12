@@ -3,20 +3,29 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import sqlite3
 import threading
+import unicodedata
 import uuid
 from collections.abc import Collection
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 
 from rag_manager.clusters import infer_artifact_classification
-from rag_manager.xref import ArtifactPayload
+from rag_manager.config import VectorBackendMode
+from rag_manager.xref import (
+    ArtifactPayload,
+    make_deeptutor_xref_id,
+    normalize_deeptutor_uri,
+    parse_deeptutor_uri,
+    resolve_deeptutor_reference,
+)
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS artifacts (
@@ -151,11 +160,14 @@ def _normalize_vector(vec: list[float] | np.ndarray) -> np.ndarray:
     return arr
 
 
+def _is_fts_token_char(ch: str) -> bool:
+    return ch.isalnum() or ch in ("_", "-") or unicodedata.category(ch).startswith("M")
+
+
 def _sanitize_fts_query(query: str) -> str:
     """Turn arbitrary natural-language input into a safe FTS5 OR query."""
     tokens = [
-        "".join(ch for ch in part if ch.isalnum() or ch in ("_", "-"))
-        for part in query.strip().split()
+        "".join(ch for ch in part if _is_fts_token_char(ch)) for part in query.strip().split()
     ]
     clean = [f'"{tok}"' for tok in tokens if len(tok) >= 2]
     if not clean:
@@ -315,8 +327,20 @@ class GraphContext:
 class IndexStore:
     """Single-writer SQLite WAL index for multimodal RAG chunks and xref links."""
 
-    def __init__(self, db_path: Path) -> None:
+    _SSD_STREAM_BATCH_ROWS = 4096
+
+    def __init__(
+        self,
+        db_path: Path,
+        *,
+        vector_backend: VectorBackendMode = "auto",
+        vector_ssd_threshold_chunks: int = 50_000,
+    ) -> None:
         self.db_path = db_path
+        self.vector_backend: VectorBackendMode = (
+            vector_backend if vector_backend in ("ram", "ssd", "auto") else "auto"
+        )
+        self.vector_ssd_threshold_chunks = max(1, int(vector_ssd_threshold_chunks))
         self._cache_lock = threading.RLock()
         self._cache_epoch = 0
         self._cache_stamp: tuple[int, int, int, int] | None = None
@@ -331,6 +355,18 @@ class IndexStore:
                 np.ndarray,
             ],
         ] = {}
+        self._ssd_meta_cache: dict[
+            int,
+            tuple[
+                tuple[str, ...],
+                tuple[str, ...],
+                tuple[str, ...],
+                tuple[str, ...],
+                tuple[str, ...],
+                Path,
+                int,
+            ],
+        ] = {}
 
     def _file_stamp(self) -> tuple[int, int, int, int]:
         db_st = self.db_path.stat()
@@ -341,11 +377,34 @@ class IndexStore:
         return (self._cache_epoch, db_st.st_mtime_ns, 0, 0)
 
     def invalidate_vector_cache(self) -> None:
-        """Clear cached float32 embedding matrices after a write or delete."""
+        """Clear cached float32 RAM matrices and float16 SSD slab metadata after writes."""
         with self._cache_lock:
             self._cache_epoch += 1
             self._cache_stamp = None
             self._vector_cache.clear()
+            self._ssd_meta_cache.clear()
+
+    def vector_backend_status(self) -> dict[str, Any]:
+        """Return configured and effective Tier 2 vector backend status."""
+        chunk_count = 0
+        if self.db_path.exists():
+            with self.connect(read_only=True) as conn:
+                if self._has_table(conn, "chunks"):
+                    row = conn.execute("SELECT COUNT(*) FROM chunks").fetchone()
+                    chunk_count = int(row[0]) if row is not None else 0
+        effective: Literal["ram", "ssd"]
+        if self.vector_backend == "ram":
+            effective = "ram"
+        elif self.vector_backend == "ssd":
+            effective = "ssd"
+        else:
+            effective = "ssd" if chunk_count > self.vector_ssd_threshold_chunks else "ram"
+        return {
+            "configured": self.vector_backend,
+            "effective": effective,
+            "ssd_threshold_chunks": self.vector_ssd_threshold_chunks,
+            "chunk_count": chunk_count,
+        }
 
     def connect(self, read_only: bool = False) -> sqlite3.Connection:
         """Open SQLite connection enforcing WAL, busy_timeout=5000, and optional ?mode=ro."""
@@ -424,10 +483,36 @@ class IndexStore:
         return IndexStore._has_table(conn, "concepts")
 
     @staticmethod
-    def _prune_orphan_concepts(conn: sqlite3.Connection) -> None:
-        """Remove concepts (and their edges) left with no surviving chunk mention."""
+    def _delete_artifact_concept_edges(conn: sqlite3.Connection, artifact_id: str) -> None:
+        """Delete concept_edges sourced from chunks or summary_nodes of ``artifact_id``."""
         conn.execute(
-            "DELETE FROM concepts WHERE concept_id NOT IN (SELECT concept_id FROM concept_mentions)"
+            """
+            DELETE FROM concept_edges
+            WHERE source_chunk_id IN (
+                SELECT chunk_id FROM chunks WHERE artifact_id = ?
+                UNION ALL
+                SELECT summary_id FROM summary_nodes WHERE artifact_id = ?
+            )
+            """,
+            (artifact_id, artifact_id),
+        )
+
+    @staticmethod
+    def _prune_orphan_concepts(conn: sqlite3.Connection) -> None:
+        """Remove concepts left with neither a chunk mention nor a surviving edge."""
+        conn.execute(
+            """
+            DELETE FROM concepts
+            WHERE NOT EXISTS (
+                SELECT 1 FROM concept_mentions m WHERE m.concept_id = concepts.concept_id
+            )
+              AND NOT EXISTS (
+                SELECT 1 FROM concept_edges ef WHERE ef.from_concept_id = concepts.concept_id
+            )
+              AND NOT EXISTS (
+                SELECT 1 FROM concept_edges et WHERE et.to_concept_id = concepts.concept_id
+            )
+            """
         )
 
     def get_artifact_hash(self, source_uri: str) -> str | None:
@@ -487,6 +572,7 @@ class IndexStore:
             file_path=artifact.file_path,
             source_app=artifact.source_app,
             title=artifact.title,
+            xref_id=artifact.xref_id,
             metadata=artifact.metadata,
         )
         stored_meta = dict(artifact.metadata)
@@ -505,6 +591,7 @@ class IndexStore:
                 str(existing["artifact_id"]) if existing else f"art_{uuid.uuid4().hex[:12]}"
             )
 
+            self._delete_artifact_concept_edges(conn, artifact_id)
             conn.execute("DELETE FROM chunks_fts WHERE artifact_id = ?", (artifact_id,))
             conn.execute("DELETE FROM chunks WHERE artifact_id = ?", (artifact_id,))
             conn.execute("DELETE FROM summary_nodes WHERE artifact_id = ?", (artifact_id,))
@@ -659,36 +746,74 @@ class IndexStore:
             if query_embedding is not None and len(query_embedding) > 0 and include_vector:
                 q_vec = _normalize_vector(query_embedding)
                 q_dim = int(q_vec.shape[0])
-                cached = self._get_or_load_vector_matrix(conn, q_dim)
-                if cached is not None:
-                    chunk_ids, modalities, titles_lower, row_clusters, domains_lower, matrix = (
-                        cached
-                    )
-                    mask = np.ones(len(chunk_ids), dtype=bool)
-                    if title_filter:
-                        needle = title_filter.lower()
-                        mask &= np.array([needle in t for t in titles_lower], dtype=bool)
-                    if modality:
-                        mask &= np.array([m == modality for m in modalities], dtype=bool)
-                    if allowed_clusters is not None:
-                        mask &= np.array([c in allowed_clusters for c in row_clusters], dtype=bool)
-                    if domain_needles:
-                        mask &= np.array(
-                            [any(d in dl for d in domain_needles) for dl in domains_lower],
-                            dtype=bool,
+                vec_limit = max(top_k * 8, 40)
+                backend = self._resolve_vector_backend(conn, q_dim)
+                if backend == "ssd":
+                    slab_entry = self._ensure_ssd_slab(conn, q_dim)
+                    if slab_entry is not None:
+                        (
+                            chunk_ids,
+                            modalities,
+                            titles_lower,
+                            row_clusters,
+                            domains_lower,
+                            slab_path,
+                            row_count,
+                        ) = slab_entry
+                        mask = self._build_vector_mask(
+                            chunk_ids=chunk_ids,
+                            modalities=modalities,
+                            titles_lower=titles_lower,
+                            row_clusters=row_clusters,
+                            domains_lower=domains_lower,
+                            title_filter=title_filter,
+                            modality=modality,
+                            allowed_clusters=allowed_clusters,
+                            domain_needles=domain_needles,
+                            allowed_ids=allowed_ids,
                         )
-                    if allowed_ids is not None:
-                        mask &= np.array([cid in allowed_ids for cid in chunk_ids], dtype=bool)
-
-                    if bool(np.any(mask)):
-                        active_idx = np.flatnonzero(mask)
-                        sims = matrix[active_idx] @ q_vec
-                        order = np.argsort(-sims)
-                        for rank_idx, local_idx in enumerate(order[: max(top_k * 8, 40)], start=1):
-                            orig_idx = int(active_idx[int(local_idx)])
-                            cid = chunk_ids[orig_idx]
-                            vec_ranks[cid] = rank_idx
-                            cosine_scores[cid] = float(sims[int(local_idx)])
+                        if bool(np.any(mask)):
+                            active_idx = np.flatnonzero(mask)
+                            sims = self._stream_mmap_cosine(
+                                slab_path,
+                                row_count=row_count,
+                                embedding_dim=q_dim,
+                                active_idx=active_idx,
+                                q_vec=q_vec,
+                            )
+                            order = np.argsort(-sims)
+                            for rank_idx, local_idx in enumerate(order[:vec_limit], start=1):
+                                orig_idx = int(active_idx[int(local_idx)])
+                                cid = chunk_ids[orig_idx]
+                                vec_ranks[cid] = rank_idx
+                                cosine_scores[cid] = float(sims[int(local_idx)])
+                else:
+                    cached = self._get_or_load_vector_matrix(conn, q_dim)
+                    if cached is not None:
+                        chunk_ids, modalities, titles_lower, row_clusters, domains_lower, matrix = (
+                            cached
+                        )
+                        mask = self._build_vector_mask(
+                            chunk_ids=chunk_ids,
+                            modalities=modalities,
+                            titles_lower=titles_lower,
+                            row_clusters=row_clusters,
+                            domains_lower=domains_lower,
+                            title_filter=title_filter,
+                            modality=modality,
+                            allowed_clusters=allowed_clusters,
+                            domain_needles=domain_needles,
+                            allowed_ids=allowed_ids,
+                        )
+                        if bool(np.any(mask)):
+                            active_idx = np.flatnonzero(mask)
+                            sims = matrix[active_idx] @ q_vec
+                            order = np.argsort(-sims)
+                            for rank_idx, local_idx in enumerate(order[:vec_limit], start=1):
+                                orig_idx = int(active_idx[int(local_idx)])
+                                cid = chunk_ids[orig_idx]
+                                vec_ranks[cid] = rank_idx
+                                cosine_scores[cid] = float(sims[int(local_idx)])
 
             candidate_ids = set(fts_ranks) | set(vec_ranks)
             if not candidate_ids:
@@ -847,6 +972,7 @@ class IndexStore:
             if row is None:
                 return False
             artifact_id = str(row["artifact_id"])
+            self._delete_artifact_concept_edges(conn, artifact_id)
             conn.execute("DELETE FROM chunks_fts WHERE artifact_id = ?", (artifact_id,))
             conn.execute("DELETE FROM chunks WHERE artifact_id = ?", (artifact_id,))
             conn.execute("DELETE FROM artifacts WHERE artifact_id = ?", (artifact_id,))
@@ -854,6 +980,249 @@ class IndexStore:
             conn.commit()
         self.invalidate_vector_cache()
         return True
+
+    @staticmethod
+    def _build_vector_mask(
+        *,
+        chunk_ids: tuple[str, ...],
+        modalities: tuple[str, ...],
+        titles_lower: tuple[str, ...],
+        row_clusters: tuple[str, ...],
+        domains_lower: tuple[str, ...],
+        title_filter: str | None,
+        modality: str | None,
+        allowed_clusters: set[str] | None,
+        domain_needles: tuple[str, ...],
+        allowed_ids: set[str] | None,
+    ) -> np.ndarray:
+        mask = np.ones(len(chunk_ids), dtype=bool)
+        if title_filter:
+            needle = title_filter.lower()
+            mask &= np.array([needle in t for t in titles_lower], dtype=bool)
+        if modality:
+            mask &= np.array([m == modality for m in modalities], dtype=bool)
+        if allowed_clusters is not None:
+            mask &= np.array([c in allowed_clusters for c in row_clusters], dtype=bool)
+        if domain_needles:
+            mask &= np.array(
+                [any(d in dl for d in domain_needles) for dl in domains_lower],
+                dtype=bool,
+            )
+        if allowed_ids is not None:
+            mask &= np.array([cid in allowed_ids for cid in chunk_ids], dtype=bool)
+        return mask
+
+    def _slab_paths(self, embedding_dim: int) -> tuple[Path, Path]:
+        stem = self.db_path.stem
+        base_dir = self.db_path.parent
+        return (
+            base_dir / f"{stem}.vectors_{embedding_dim}.f16",
+            base_dir / f"{stem}.vectors_{embedding_dim}.meta.json",
+        )
+
+    def _resolve_vector_backend(
+        self,
+        conn: sqlite3.Connection,
+        embedding_dim: int,
+    ) -> Literal["ram", "ssd"]:
+        if self.vector_backend == "ram":
+            return "ram"
+        if self.vector_backend == "ssd":
+            return "ssd"
+        row = conn.execute(
+            "SELECT COUNT(*) FROM chunks WHERE embedding_dim = ?",
+            (embedding_dim,),
+        ).fetchone()
+        count = int(row[0]) if row is not None else 0
+        return "ssd" if count > self.vector_ssd_threshold_chunks else "ram"
+
+    @staticmethod
+    def _close_memmap(mm: np.memmap[Any, Any]) -> None:
+        raw_mmap = getattr(mm, "_mmap", None)
+        if raw_mmap is not None:
+            raw_mmap.close()
+
+    def _stream_mmap_cosine(
+        self,
+        slab_path: Path,
+        *,
+        row_count: int,
+        embedding_dim: int,
+        active_idx: np.ndarray,
+        q_vec: np.ndarray,
+    ) -> np.ndarray:
+        """Compute cosine similarities over a float16 memmap slab in bounded RAM chunks."""
+        sims = np.empty(len(active_idx), dtype=np.float32)
+        mm: np.memmap[Any, Any] = np.memmap(
+            slab_path,
+            dtype=np.float16,
+            mode="r",
+            shape=(row_count, embedding_dim),
+        )
+        try:
+            batch = self._SSD_STREAM_BATCH_ROWS
+            for start in range(0, len(active_idx), batch):
+                end = min(start + batch, len(active_idx))
+                idx_slice = active_idx[start:end]
+                block = np.asarray(mm[idx_slice], dtype=np.float32)
+                sims[start:end] = block @ q_vec
+        finally:
+            self._close_memmap(mm)
+            del mm
+        return sims
+
+    def _ensure_ssd_slab(
+        self,
+        conn: sqlite3.Connection,
+        embedding_dim: int,
+    ) -> (
+        tuple[
+            tuple[str, ...],
+            tuple[str, ...],
+            tuple[str, ...],
+            tuple[str, ...],
+            tuple[str, ...],
+            Path,
+            int,
+        ]
+        | None
+    ):
+        """Materialize or reuse a float16 mmap slab + metadata sidecar for SSD vector search."""
+        with self._cache_lock:
+            stamp = self._file_stamp()
+            if self._cache_stamp != stamp:
+                self._vector_cache.clear()
+                self._ssd_meta_cache.clear()
+                self._cache_stamp = stamp
+            if embedding_dim in self._ssd_meta_cache:
+                cached = self._ssd_meta_cache[embedding_dim]
+                if cached[5].is_file():
+                    return cached
+
+            slab_path, meta_path = self._slab_paths(embedding_dim)
+            db_stamp = [stamp[1], stamp[2], stamp[3]]
+
+            if slab_path.is_file() and meta_path.is_file():
+                try:
+                    sidecar = json.loads(meta_path.read_text(encoding="utf-8"))
+                    row_count = int(sidecar.get("row_count", 0))
+                    expected_bytes = row_count * embedding_dim * 2
+                    if (
+                        isinstance(sidecar, dict)
+                        and sidecar.get("db_stamp") == db_stamp
+                        and sidecar.get("embedding_dim") == embedding_dim
+                        and row_count > 0
+                        and slab_path.stat().st_size == expected_bytes
+                    ):
+                        entry = (
+                            tuple(str(x) for x in sidecar["chunk_ids"]),
+                            tuple(str(x) for x in sidecar["modalities"]),
+                            tuple(str(x) for x in sidecar["titles_lower"]),
+                            tuple(str(x) for x in sidecar["row_clusters"]),
+                            tuple(str(x) for x in sidecar["domains_lower"]),
+                            slab_path,
+                            row_count,
+                        )
+                        self._ssd_meta_cache[embedding_dim] = entry
+                        return entry
+                except Exception:
+                    pass
+
+            count_row = conn.execute(
+                "SELECT COUNT(*) FROM chunks WHERE embedding_dim = ?",
+                (embedding_dim,),
+            ).fetchone()
+            total_rows = int(count_row[0]) if count_row is not None else 0
+            if total_rows <= 0:
+                return None
+
+            has_cluster_col = self._has_column(conn, "artifacts", "cluster")
+            scope_cols = (
+                ", a.cluster AS cluster_val, LOWER(a.domain) AS domain_lower"
+                if has_cluster_col
+                else ", 'general' AS cluster_val, '' AS domain_lower"
+            )
+            cursor = conn.execute(
+                f"""
+                SELECT c.chunk_id, c.modality, LOWER(a.title) AS title_lower{scope_cols},
+                       c.embedding_blob
+                FROM chunks c
+                JOIN artifacts a ON a.artifact_id = c.artifact_id
+                WHERE c.embedding_dim = ?
+                """,
+                (embedding_dim,),
+            )
+
+            chunk_ids_l: list[str] = []
+            modalities_l: list[str] = []
+            titles_l: list[str] = []
+            clusters_l: list[str] = []
+            domains_l: list[str] = []
+
+            slab_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_slab = slab_path.with_suffix(".f16.tmp")
+            tmp_meta = meta_path.with_suffix(".json.tmp")
+            mm: np.memmap[Any, Any] = np.memmap(
+                tmp_slab,
+                dtype=np.float16,
+                mode="w+",
+                shape=(total_rows, embedding_dim),
+            )
+            offset = 0
+            try:
+                while True:
+                    batch = cursor.fetchmany(2048)
+                    if not batch:
+                        break
+                    vecs = np.vstack(
+                        [np.frombuffer(r["embedding_blob"], dtype=np.float32) for r in batch]
+                    )
+                    end = offset + len(batch)
+                    mm[offset:end] = vecs.astype(np.float16)
+                    offset = end
+                    for r in batch:
+                        chunk_ids_l.append(str(r["chunk_id"]))
+                        modalities_l.append(str(r["modality"]))
+                        titles_l.append(str(r["title_lower"]))
+                        clusters_l.append(str(r["cluster_val"] or "general").lower())
+                        domains_l.append(str(r["domain_lower"] or ""))
+                mm.flush()
+            finally:
+                self._close_memmap(mm)
+                del mm
+
+            if offset == 0:
+                tmp_slab.unlink(missing_ok=True)
+                return None
+
+            os.replace(tmp_slab, slab_path)
+            sidecar_payload = {
+                "db_stamp": db_stamp,
+                "embedding_dim": embedding_dim,
+                "row_count": offset,
+                "chunk_ids": chunk_ids_l,
+                "modalities": modalities_l,
+                "titles_lower": titles_l,
+                "row_clusters": clusters_l,
+                "domains_lower": domains_l,
+            }
+            tmp_meta.write_text(
+                json.dumps(sidecar_payload, ensure_ascii=False, separators=(",", ":")),
+                encoding="utf-8",
+            )
+            os.replace(tmp_meta, meta_path)
+
+            entry = (
+                tuple(chunk_ids_l),
+                tuple(modalities_l),
+                tuple(titles_l),
+                tuple(clusters_l),
+                tuple(domains_l),
+                slab_path,
+                offset,
+            )
+            self._ssd_meta_cache[embedding_dim] = entry
+            return entry
 
     def _get_or_load_vector_matrix(
         self,
@@ -875,6 +1244,7 @@ class IndexStore:
             stamp = self._file_stamp()
             if self._cache_stamp != stamp:
                 self._vector_cache.clear()
+                self._ssd_meta_cache.clear()
                 self._cache_stamp = stamp
             if embedding_dim in self._vector_cache:
                 return self._vector_cache[embedding_dim]
@@ -921,7 +1291,7 @@ class IndexStore:
             self._ensure_schema(conn)
             rows = conn.execute(
                 """
-                SELECT artifact_id, source_app, title, file_path, metadata_json,
+                SELECT artifact_id, xref_id, source_app, title, file_path, metadata_json,
                        domain, subfolder, cluster
                 FROM artifacts
                 """
@@ -936,6 +1306,7 @@ class IndexStore:
                     file_path=Path(str(r["file_path"])),
                     source_app=str(r["source_app"]),
                     title=str(r["title"]),
+                    xref_id=str(r["xref_id"]),
                     books_root=books_root,
                     metadata=meta,
                 )
@@ -1060,33 +1431,61 @@ class IndexStore:
             conn.commit()
 
     def resolve_xref(self, xref_id: str) -> dict[str, Any]:
-        """Resolve all artifacts matching xref_id plus connected xref_edges."""
+        """Resolve all artifacts matching xref_id (or deeptutor:// URI) plus xref_edges."""
+        raw_ref = xref_id.strip()
+        dt_ref: dict[str, str] | None = None
+        lookup_xref = raw_ref
+        lookup_uri: str | None = None
+        if parse_deeptutor_uri(raw_ref) is not None:
+            lookup_uri = normalize_deeptutor_uri(raw_ref)
+            lookup_xref = make_deeptutor_xref_id(lookup_uri)
+            dt_ref = resolve_deeptutor_reference(lookup_uri)
+
         if not self.db_path.exists():
-            return {"xref_id": xref_id, "artifacts": [], "edges": []}
+            out: dict[str, Any] = {"xref_id": lookup_xref, "artifacts": [], "edges": []}
+            if dt_ref is not None:
+                out["deeptutor"] = dt_ref
+            return out
+
         with self.connect(read_only=True) as conn:
-            art_rows = conn.execute(
-                """
-                SELECT
-                    a.artifact_id, a.xref_id, a.source_app, a.source_uri,
-                    a.title, a.author, a.file_path, a.metadata_json, a.updated_at,
-                    COUNT(c.chunk_id) AS chunk_count
-                FROM artifacts a
-                LEFT JOIN chunks c ON c.artifact_id = a.artifact_id
-                WHERE a.xref_id = ?
-                GROUP BY a.artifact_id
-                """,
-                (xref_id,),
-            ).fetchall()
+            if lookup_uri is not None:
+                art_rows = conn.execute(
+                    """
+                    SELECT
+                        a.artifact_id, a.xref_id, a.source_app, a.source_uri,
+                        a.title, a.author, a.file_path, a.metadata_json, a.updated_at,
+                        COUNT(c.chunk_id) AS chunk_count
+                    FROM artifacts a
+                    LEFT JOIN chunks c ON c.artifact_id = a.artifact_id
+                    WHERE a.xref_id = ? OR a.source_uri = ?
+                    GROUP BY a.artifact_id
+                    """,
+                    (lookup_xref, lookup_uri),
+                ).fetchall()
+            else:
+                art_rows = conn.execute(
+                    """
+                    SELECT
+                        a.artifact_id, a.xref_id, a.source_app, a.source_uri,
+                        a.title, a.author, a.file_path, a.metadata_json, a.updated_at,
+                        COUNT(c.chunk_id) AS chunk_count
+                    FROM artifacts a
+                    LEFT JOIN chunks c ON c.artifact_id = a.artifact_id
+                    WHERE a.xref_id = ?
+                    GROUP BY a.artifact_id
+                    """,
+                    (lookup_xref,),
+                ).fetchall()
             edge_rows = conn.execute(
                 """
                 SELECT from_xref_id, to_xref_id, relation, source_app
                 FROM xref_edges
                 WHERE from_xref_id = ? OR to_xref_id = ?
                 """,
-                (xref_id, xref_id),
+                (lookup_xref, lookup_xref),
             ).fetchall()
-            return {
-                "xref_id": xref_id,
+            result: dict[str, Any] = {
+                "xref_id": lookup_xref,
                 "artifacts": [
                     {
                         "artifact_id": str(r["artifact_id"]),
@@ -1112,6 +1511,9 @@ class IndexStore:
                     for e in edge_rows
                 ],
             }
+            if dt_ref is not None:
+                result["deeptutor"] = dt_ref
+            return result
 
     # ---- LightRAG-style concept graph -------------------------------------------------
 

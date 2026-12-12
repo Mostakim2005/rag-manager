@@ -12,6 +12,9 @@ from rag_manager.xref import (
     ChunkInput,
     SourceApp,
     extract_xref_metadata,
+    make_deeptutor_xref_id,
+    normalize_deeptutor_uri,
+    parse_deeptutor_uri,
     slugify,
 )
 
@@ -45,12 +48,6 @@ def extract_text_artifact(
     digest = compute_file_sha256(resolved)
 
     xref_raw = xref_override or fm.get("xref_id")
-    if isinstance(xref_raw, str) and xref_raw.strip():
-        xref_id = xref_raw.strip()
-    else:
-        path_hash = hashlib.sha256(str(resolved).lower().encode("utf-8")).hexdigest()[:8]
-        xref_id = f"xref_{slugify(title, max_len=32)}_{path_hash}"
-
     source_uri = resolved.as_uri()
     if source_app == "obsidian" and vault_root is not None:
         try:
@@ -59,7 +56,26 @@ def extract_text_artifact(
         except ValueError:
             pass
     elif isinstance(fm.get("source_uri"), str) and str(fm["source_uri"]).strip():
-        source_uri = str(fm["source_uri"]).strip()
+        raw_uri = str(fm["source_uri"]).strip()
+        if parse_deeptutor_uri(raw_uri) is not None:
+            source_uri = normalize_deeptutor_uri(raw_uri)
+        else:
+            source_uri = raw_uri
+    elif source_app == "deeptutor":
+        dt_uri = fm.get("deeptutor_uri")
+        dt_sid = fm.get("deeptutor_session_id")
+        if isinstance(dt_uri, str) and dt_uri.strip():
+            source_uri = normalize_deeptutor_uri(dt_uri)
+        elif isinstance(dt_sid, str) and dt_sid.strip():
+            source_uri = normalize_deeptutor_uri(dt_sid, default_kind="session")
+
+    if isinstance(xref_raw, str) and xref_raw.strip():
+        xref_id = xref_raw.strip()
+    elif source_app == "deeptutor" and parse_deeptutor_uri(source_uri) is not None:
+        xref_id = make_deeptutor_xref_id(source_uri)
+    else:
+        path_hash = hashlib.sha256(str(resolved).lower().encode("utf-8")).hexdigest()[:8]
+        xref_id = f"xref_{slugify(title, max_len=32)}_{path_hash}"
 
     chunks = [
         ChunkInput(

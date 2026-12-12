@@ -96,6 +96,7 @@ class IngestJob:
     max_image_pages: int | None
     force: bool
     backfill_images: bool = False
+    ocr_scanned: bool = False
     status: str = "queued"
     current_chunk: int = 0
     total_chunks: int = 0
@@ -198,6 +199,7 @@ class IngestJobManager:
         max_image_pages: int | None = None,
         force: bool = False,
         backfill_images: bool = False,
+        ocr_scanned: bool = False,
     ) -> list[dict[str, Any]]:
         """Validate and append one or more books onto the sequential embedding queue."""
         prof = get_thermal_profile(profile)
@@ -217,6 +219,7 @@ class IngestJobManager:
                     max_image_pages=max_image_pages,
                     force=force,
                     backfill_images=backfill_images,
+                    ocr_scanned=ocr_scanned,
                 )
                 self._queue.append(job)
                 self._jobs[job.job_id] = job
@@ -324,6 +327,7 @@ class IngestJobManager:
                 profile=job.profile,
                 force=job.force,
                 backfill_images=job.backfill_images,
+                ocr_scanned=job.ocr_scanned,
                 progress_cb=on_progress,
                 pause_event=self._pause_event,
                 cancel_event=self._cancel_event,

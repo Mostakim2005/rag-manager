@@ -85,6 +85,7 @@ def ingest_book_file(
     image_delay_ms: int | None = None,
     force: bool = False,
     backfill_images: bool = False,
+    ocr_scanned: bool = False,
     progress_cb: Callable[[int, int, str], None] | None = None,
     pause_event: threading.Event | None = None,
     cancel_event: threading.Event | None = None,
@@ -136,6 +137,7 @@ def ingest_book_file(
         render_images=render_images,
         max_image_pages=max_image_pages,
         max_pages=max_pages,
+        ocr_scanned=ocr_scanned,
     )
     st = resolved.stat()
     payload.metadata["file_size"] = st.st_size

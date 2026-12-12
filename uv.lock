@@ -629,6 +629,35 @@ wheels = [
 ]
 
 [[package]]
+name = "libzim"
+version = "4.1.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/b8/98/698efd326ecd15e45ba651250b7444945909c39ef2781c6a0e4ceba333b8/libzim-4.1.0.tar.gz", hash = "sha256:fe2b07af5a27bfde6ac8620cd2d35328b5b012ab4c8c48ecdf0a82901248cd01", size = 72659, upload-time = "2026-11-05T13:25:12.376Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/a6/8b/6defb7c0ba251174b3a62dfc44dd553ae4dfd7bf0bbb61c6b89f47f65848/libzim-4.1.0-cp311-abi3-macosx_13_0_arm64.whl", hash = "sha256:a381bdd4afd7db7524f631d91485e4687fd1498354e4ecf47f51c12750913bf6", size = 3351098, upload-time = "2026-11-05T13:24:16.134Z" },
+    { url = "https://files.pythonhosted.org/packages/7a/a8/7317e14ac3ca83555b34ccafc535c10c32c9e36c8e74cf36c11eb4d11e92/libzim-4.1.0-cp311-abi3-macosx_13_0_x86_64.whl", hash = "sha256:af2be7b69053ba822a1030ad49be50e3ab5d8c266357926475221d717149589c", size = 3667167, upload-time = "2026-11-05T13:24:19.154Z" },
+    { url = "https://files.pythonhosted.org/packages/cb/2b/4a36963684f181b023cfd9be3db930ae817a437a9bac788d8b2e89bc1c31/libzim-4.1.0-cp311-abi3-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:791fccae1b3364c310320326dfea0277bc4677cb72719472ab9591750dd4a5e8", size = 19550057, upload-time = "2026-11-05T13:24:21.184Z" },
+    { url = "https://files.pythonhosted.org/packages/52/bd/a87402490110377c1411ef83b802f64ac1cc76ab7654ce1802a8b42ac9a7/libzim-4.1.0-cp311-abi3-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:cd26c60e90a2d7f619a6db98e89892d1f429cdbb80d47a4318a659b1d985db1f", size = 20020495, upload-time = "2026-11-05T13:24:24.622Z" },
+    { url = "https://files.pythonhosted.org/packages/8d/89/8941c2015941acedb3c72c04457ad64f2b7574fc3006dcdcc1cc87646c1d/libzim-4.1.0-cp311-abi3-musllinux_1_2_aarch64.whl", hash = "sha256:a71ea670673fd3ec0a025cb597a1813d449dda695897a8c112b598f293b27315", size = 20796867, upload-time = "2026-11-05T13:24:27.341Z" },
+    { url = "https://files.pythonhosted.org/packages/bb/d7/c9dc8f75977d72eb9ca0a24a2bfd23eaa9dbedeffb29c27ba9e40add941a/libzim-4.1.0-cp311-abi3-musllinux_1_2_x86_64.whl", hash = "sha256:f50b61424f0b81f1a3a219ffb7c8c6d6213c3c6b2cee3e5b9336219cfe126211", size = 21263884, upload-time = "2026-11-05T13:24:30.318Z" },
+    { url = "https://files.pythonhosted.org/packages/62/80/de104dc819d7bb3aa33c896e8bbac624ad2dfc60e44eabf63621e8e11beb/libzim-4.1.0-cp311-abi3-win_amd64.whl", hash = "sha256:dca423764a70bfe9420f0f5f4697ed6d9f2615f63b7bd37a75c0e616522d988e", size = 16065476, upload-time = "2026-11-05T13:24:33.16Z" },
+    { url = "https://files.pythonhosted.org/packages/1a/fd/baa1aed99d3b5b0c8a8c35f13e4cd8c2d21b89d70c69ac7b36a4b131720d/libzim-4.1.0-cp314-cp314t-macosx_13_0_arm64.whl", hash = "sha256:e4f796c60bb769c73169466fb5892ca7976d27585fe006d5b7a7ee2b131f6027", size = 3384786, upload-time = "2026-11-05T13:24:36.067Z" },
+    { url = "https://files.pythonhosted.org/packages/4c/32/9a38b698124085e3aaa91bc819518a88ae6383f650ec23fb7eaab588c18f/libzim-4.1.0-cp314-cp314t-macosx_13_0_x86_64.whl", hash = "sha256:122b39478bf2eba396d01491fe6b08ad0f226fcd6891022412b95b6c37b8fe89", size = 3703669, upload-time = "2026-11-05T13:24:37.734Z" },
+    { url = "https://files.pythonhosted.org/packages/58/66/b5da59d8b131206e05e8bfa7d9ff425cfe0412ff9552ce7c7aaaa55f8fd1/libzim-4.1.0-cp314-cp314t-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:e1b77a822ff41e95fb142e87f0c3d5d1fca7ce48a8902325f7f21141ef95ee0e", size = 19602483, upload-time = "2026-11-05T13:24:40.244Z" },
+    { url = "https://files.pythonhosted.org/packages/80/10/c8b7b68d6e0689b480c0ecafb625f4d9b4ae3ee9981d87ae1528afa28005/libzim-4.1.0-cp314-cp314t-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:664e05e4541cf0a2e6f04fac84dd3b808dafb36b71eac0694e2f5cf94bff021a", size = 20047744, upload-time = "2026-11-05T13:24:43.716Z" },
+    { url = "https://files.pythonhosted.org/packages/a7/dd/6346f0276a013685ab817321f86e59db80f0aa86f19c3259969cc6ff76c2/libzim-4.1.0-cp314-cp314t-musllinux_1_2_aarch64.whl", hash = "sha256:dedea2f9e79e783565fc5b539a589faf1e1fc841efd6bc0c259cca3d4700a065", size = 20841091, upload-time = "2026-11-05T13:24:46.717Z" },
+    { url = "https://files.pythonhosted.org/packages/b0/6a/2bea22438f14ed92c626b6fbae46e33bbc2869dc23cafe8454ce2dc5159b/libzim-4.1.0-cp314-cp314t-musllinux_1_2_x86_64.whl", hash = "sha256:f7772e66d62a55f7561899ec061217333997598967f2187c456ac57efc4d3406", size = 21285163, upload-time = "2026-11-05T13:24:49.764Z" },
+    { url = "https://files.pythonhosted.org/packages/79/f3/ccb24c8963d3b72bdee6a86816f5f1aca1f6f67bce286c823e8e78e3968b/libzim-4.1.0-cp314-cp314t-win_amd64.whl", hash = "sha256:4b4e75aba8f1211fe47a81915b68f514dc0d850662e63506454f82f0351b1b1c", size = 16759638, upload-time = "2026-11-05T13:24:52.681Z" },
+    { url = "https://files.pythonhosted.org/packages/7e/cc/385dcbbd664ba75760634fdc4f36891afe019f6001a873185dcf58c9d2a0/libzim-4.1.0-cp315-cp315t-macosx_13_0_arm64.whl", hash = "sha256:fb2f3bd09510bfb709adf3e3f61b7340aca84c85074999cf6664b8e88247076a", size = 3384190, upload-time = "2026-11-05T13:24:55.183Z" },
+    { url = "https://files.pythonhosted.org/packages/78/b0/f899b7ae989c843284cf3e4d55c16f7deef6f8f28c2b51b6e883b12cddc1/libzim-4.1.0-cp315-cp315t-macosx_13_0_x86_64.whl", hash = "sha256:ce4b8c014794f85ef4687b6d0beb18628f6cb933c75af9472bfa30c36b329764", size = 3702796, upload-time = "2026-11-05T13:24:56.685Z" },
+    { url = "https://files.pythonhosted.org/packages/15/84/af8670b166b40121f2bf928a571e4cd7cbf2e8e08f90aaf910be18d04041/libzim-4.1.0-cp315-cp315t-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:b41596893d94d4030345575bc32d9279cdd3bede7acfc9cdd68a85c056b5bfe7", size = 19598889, upload-time = "2026-11-05T13:24:58.738Z" },
+    { url = "https://files.pythonhosted.org/packages/ab/fd/b822fa2d83354424f754c86bcf088dea714236ec1c74bfe20b1cfbe9ff9d/libzim-4.1.0-cp315-cp315t-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:5cd842780963a387d5f303e1301addc75d0f3de4ca21e37bea7ea7e05398b173", size = 20058563, upload-time = "2026-11-05T13:25:01.711Z" },
+    { url = "https://files.pythonhosted.org/packages/d0/90/2031566b2258ccd68ee7db77f14a30709f2ef1fabb13a54d77c5648e6520/libzim-4.1.0-cp315-cp315t-musllinux_1_2_aarch64.whl", hash = "sha256:6158c31c5e4a07dc8fe2acfd9b08eaa287392b66f81ac834f9e6fa8657a8f681", size = 20837614, upload-time = "2026-11-05T13:25:04.45Z" },
+    { url = "https://files.pythonhosted.org/packages/cf/a8/c4bc750e5120e0303b9b4f8cb2ee3f75b7a50c3a487388251cc85c3f424c/libzim-4.1.0-cp315-cp315t-musllinux_1_2_x86_64.whl", hash = "sha256:8de4bbee3897bf27282cf4ab9a6562551e4de511046085b96cec8d2bb018843e", size = 21291798, upload-time = "2026-11-05T13:25:07.436Z" },
+    { url = "https://files.pythonhosted.org/packages/29/cb/317b5cf79343088d3160d5fff65f18e1f4acf9f8ec5478660f1b9952f4a8/libzim-4.1.0-cp315-cp315t-win_amd64.whl", hash = "sha256:237d81de414e4d8dc696a0acaaf6fff84451ed263ea5438c8cd81f5804815993", size = 16758999, upload-time = "2026-11-05T13:25:10.422Z" },
+]
+
+[[package]]
 name = "markdown-it-py"
 version = "4.3.0"
 source = { registry = "https://pypi.org/simple" }
@@ -1258,6 +1287,7 @@ dependencies = [
     { name = "beautifulsoup4" },
     { name = "fastapi" },
     { name = "httpx" },
+    { name = "libzim" },
     { name = "mcp" },
     { name = "networkx" },
     { name = "numpy" },
@@ -1284,6 +1314,7 @@ requires-dist = [
     { name = "beautifulsoup4", specifier = ">=4.12.3" },
     { name = "fastapi", specifier = ">=0.115.0" },
     { name = "httpx", specifier = ">=0.27.2" },
+    { name = "libzim", specifier = ">=4.1.0" },
     { name = "mcp", specifier = ">=1.2.0" },
     { name = "networkx", specifier = ">=3.7" },
     { name = "numpy", specifier = ">=2.1.0" },

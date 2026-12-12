@@ -1,0 +1,100 @@
+{
+  "schema_version": 1,
+  "notes": "Model-agnostic Stage 3/4 book routing rules paired with live Database Manager AA Intelligence Index lookup.",
+  "stage3": {
+    "min_aa_index": 22.0,
+    "default_profiles": ["all"],
+    "avoid_variants": {
+      "freebuff:deepseek-v4.1-flash:max": "Produces overly verbose L0 tails up to 5,457 chars; use effort='high' instead."
+    }
+  },
+  "stage4_profiles": {
+    "conceptual_dense": {
+      "description": "Idea-dense cognition, business/money/politics, CS, and medium conceptual STEM (16-54 L0s, non-drill).",
+      "min_aa_index": 32.0,
+      "min_l0": 16,
+      "max_l0": 54
+    },
+    "massive_or_drill": {
+      "description": "Large textbooks (>=55 L0s) plus workbooks, Schaum's Outlines, exam prep, and Foundation series.",
+      "min_aa_index": 38.0
+    },
+    "concise": {
+      "description": "Short primers and Very Short Introductions (<=15 L0s, non-Islamic).",
+      "min_aa_index": 28.0,
+      "max_l0": 15
+    },
+    "islamic_verse": {
+      "description": "Quran Surahs in cluster='islamic' (skipped by default unless --cluster islamic is explicitly requested).",
+      "min_aa_index": 34.0,
+      "default_skip": true
+    }
+  },
+  "high_tier_aa_threshold": 48.0,
+  "drill_or_massive_keywords": [
+    "schaum",
+    "workbook",
+    "in use",
+    "practice",
+    "ap physics",
+    "lessonbench",
+    "edexcel",
+    "complete physics",
+    "complete chemistry",
+    "all-in-one",
+    "for dummies",
+    "diagnose and fix",
+    "principles of",
+    "fundamentals of",
+    "teach yourself",
+    "electric machines",
+    "electric machinery",
+    "power plant",
+    "wireless data",
+    "digital fundamentals",
+    "telecom 101",
+    "dna demystified",
+    "critical thinking consider the verdict",
+    "basic math pre"
+  ],
+  "models": {
+    "opencode:muse-ember-1.1": {
+      "db_manager_aliases": ["muse-ember-1.1", "muse-ember-1.0"],
+      "fallback_aa_index_by_effort": {
+        "xhigh": 34.2,
+        "max": 36.1
+      },
+      "stage4_profiles": ["conceptual_dense"],
+      "min_effort": "high",
+      "quirks": "Best density + 100% LCC on conceptual/survey/medium-STEM books (16-54 L0s). Remind on STEM to prefer DERIVED_FROM/CONTRASTS_WITH over APPLIES_TO and use concept (not entity) for math abstractions."
+    },
+    "antigravity:gemini-4-hydrogen": {
+      "db_manager_aliases": ["google/gemini-4-hydrogen", "gemini-4-hydrogen"],
+      "stage4_profiles": ["massive_or_drill"],
+      "min_effort": "high",
+      "quirks": "At effort='high' (51.0 AA) excels at lean 70.7%-reuse backbones on 55-88 L0 textbooks & workbooks. Blocked below 'high' (low=1.27 edges/L0, medium=0.96 edges/L0 across batch)."
+    },
+    "deepseek-harness:subq-savant-1.4": {
+      "db_manager_aliases": ["subq-savant-1.4"],
+      "fallback_aa_index_by_effort": {
+        "high": 35.0
+      },
+      "stage4_profiles": ["concise"],
+      "max_l0": 15,
+      "min_effort": "high",
+      "quirks": "Strong DERIVED_FROM/CONTRASTS_WITH on <=15 L0 books, but fragments to 6.4%-64.3% LCC on 9-26 L0 multi-topic books. Strictly capped at max_l0=15."
+    },
+    "freebuff:deepseek-v4.1-flash": {
+      "db_manager_aliases": ["deepseek/deepseek-v4.1-flash-1017", "deepseek-v4.1-flash"],
+      "stage4_profiles": ["concise"],
+      "max_l0": 25,
+      "min_effort": "high",
+      "quirks": "28.7 AA at high; passes Stage 4 only with strict schema/weight guardrails on smaller books. Avoid effort='max' on Stage 3 (5,457-char tail)."
+    },
+    "opencode:hy-4-flash": {
+      "db_manager_aliases": ["tencent/hy4-flash", "hy4-flash"],
+      "stage4_profiles": [],
+      "quirks": "24.3 AA: ideal bulk Stage 3 RAPTOR runner (163 books, tight 640-char median), below Stage 4 28.0 AA floor."
+    }
+  }
+}
